@@ -63,7 +63,9 @@ export function Navbar({
             >
               <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-300">
                 <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
-                Live API
+                {health.storage_mode === "github-pages-sandbox"
+                  ? "GitHub Pages"
+                  : "Live API"}
               </span>
               <span className="text-emerald-400/50">|</span>
               <span className="inline-flex items-center gap-1 font-mono text-[11px]">

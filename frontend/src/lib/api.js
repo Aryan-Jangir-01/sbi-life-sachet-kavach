@@ -1,6 +1,25 @@
+import {
+  staticCompleteRide,
+  staticGetDashboard,
+  staticGetHealth,
+  staticGetRiderTransactions,
+  staticGetWeatherPreview,
+  staticOnboardVoice,
+  staticSampleCertificateBlob,
+  staticVerifyClaim,
+} from "@/lib/staticEngine";
+
 export const API_BASE_URL = (
   import.meta.env.VITE_API_BASE_URL?.trim() || "/api"
 ).replace(/\/+$/, "");
+
+function useStaticSandbox() {
+  if (import.meta.env.VITE_STATIC_FALLBACK === "true") return true;
+  if (typeof window !== "undefined" && window.location.hostname.endsWith(".github.io")) {
+    return true;
+  }
+  return false;
+}
 
 export class ApiError extends Error {
   constructor(status, detail) {
@@ -55,18 +74,22 @@ async function requestJson(path, init) {
 }
 
 export async function getHealth() {
+  if (useStaticSandbox()) return staticGetHealth();
   return requestJson("/health");
 }
 
 export async function getDashboard() {
+  if (useStaticSandbox()) return staticGetDashboard();
   return requestJson("/dashboard");
 }
 
 export async function getRiderTransactions(riderId) {
+  if (useStaticSandbox()) return staticGetRiderTransactions(riderId);
   return requestJson(`/riders/${encodeURIComponent(riderId)}/transactions`);
 }
 
 export async function onboardVoice(payload) {
+  if (useStaticSandbox()) return staticOnboardVoice(payload);
   return requestJson("/onboard-voice", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -75,6 +98,7 @@ export async function onboardVoice(payload) {
 }
 
 export async function completeRide(payload) {
+  if (useStaticSandbox()) return staticCompleteRide(payload);
   return requestJson("/complete-ride", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -83,6 +107,9 @@ export async function completeRide(payload) {
 }
 
 export async function getWeatherPreview({ lat, lon, isRainOrNight, city }) {
+  if (useStaticSandbox()) {
+    return staticGetWeatherPreview({ lat, lon, isRainOrNight, city });
+  }
   const params = new URLSearchParams({
     is_rain_or_night: String(Boolean(isRainOrNight)),
   });
@@ -93,6 +120,7 @@ export async function getWeatherPreview({ lat, lon, isRainOrNight, city }) {
 }
 
 export async function fetchSampleCertificateBlob(riderId) {
+  if (useStaticSandbox()) return staticSampleCertificateBlob(riderId);
   const params = new URLSearchParams({ rider_id: riderId });
   const url = `${API_BASE_URL}/sample-certificate?${params.toString()}`;
   let response;
@@ -109,6 +137,7 @@ export async function fetchSampleCertificateBlob(riderId) {
 }
 
 export async function verifyClaim({ riderId, document }) {
+  if (useStaticSandbox()) return staticVerifyClaim({ riderId, document });
   const formData = new FormData();
   formData.append("rider_id", riderId);
   if (document) {
