@@ -1,52 +1,43 @@
--- SBI Life GigSuraksha — Supabase PostgreSQL Schema
--- Aligned with IdeationX 3.0 (Strictly Term Life & Permanent Disability Micro-Insurance)
+-- SBI Life Sachet Kavach — Supabase PostgreSQL Schema
+-- Pay-As-You-Earn Micro Term-Life Protection (IdeationX 3.0)
 
+-- 1. Gig Workers (Policyholders)
 CREATE TABLE IF NOT EXISTS riders (
-    id TEXT PRIMARY KEY,
-    policy_id TEXT UNIQUE NOT NULL,
-    name TEXT NOT NULL,
-    age INTEGER NOT NULL CHECK (age >= 18 AND age <= 65),
-    phone TEXT NOT NULL,
-    nominee_name TEXT NOT NULL,
-    nominee_relation TEXT NOT NULL,
-    wallet_balance NUMERIC(12, 2) NOT NULL DEFAULT 500.00,
-    active_cover_amount INTEGER NOT NULL DEFAULT 0,
-    policy_status TEXT NOT NULL DEFAULT 'Onboarded',
-    city TEXT NOT NULL DEFAULT 'Bengaluru',
-    language TEXT NOT NULL DEFAULT 'hi-IN',
-    partner_platform TEXT NOT NULL DEFAULT 'Zomato',
-    last_risk_level TEXT NOT NULL DEFAULT 'Normal',
-    cover_expires_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  age INT NOT NULL,
+  nominee_name TEXT NOT NULL,
+  nominee_relation TEXT NOT NULL,
+  total_earnings NUMERIC DEFAULT 0,
+  total_premium_paid NUMERIC DEFAULT 0,
+  active_cover NUMERIC DEFAULT 200000,
+  policy_status TEXT DEFAULT 'ACTIVE',
+  rides_completed INT DEFAULT 0,
+  created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- 2. Pay-As-You-Earn Micro-Deduction Ledger
 CREATE TABLE IF NOT EXISTS micro_transactions (
-    id TEXT PRIMARY KEY,
-    rider_id TEXT NOT NULL REFERENCES riders(id) ON DELETE CASCADE,
-    ride_earning NUMERIC(10, 2) NOT NULL,
-    premium_deducted NUMERIC(10, 2) NOT NULL CHECK (premium_deducted >= 2 AND premium_deducted <= 5),
-    risk_level TEXT NOT NULL CHECK (risk_level IN ('Normal', 'High')),
-    cover_activated INTEGER NOT NULL,
-    risk_score NUMERIC(5, 4) NOT NULL DEFAULT 0.25,
-    weather_condition TEXT NOT NULL DEFAULT 'Clear',
-    shift_type TEXT NOT NULL DEFAULT 'Day Shift',
-    partner_source TEXT NOT NULL DEFAULT 'Zomato Webhook',
-    timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  id TEXT PRIMARY KEY,
+  rider_id TEXT REFERENCES riders(id) ON DELETE CASCADE,
+  ride_earning NUMERIC NOT NULL,
+  premium_deducted NUMERIC NOT NULL,
+  risk_level TEXT NOT NULL,
+  cover_granted NUMERIC NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- 3. Nominee Claim Setu Records
 CREATE TABLE IF NOT EXISTS claims (
-    id TEXT PRIMARY KEY,
-    rider_id TEXT NOT NULL REFERENCES riders(id) ON DELETE CASCADE,
-    document_url TEXT NOT NULL,
-    ai_verification_summary TEXT NOT NULL,
-    status TEXT NOT NULL,
-    extracted_name TEXT,
-    date_of_death TEXT,
-    authenticity_score NUMERIC(5, 4) DEFAULT 0.0,
-    active_7day_deductions INTEGER NOT NULL DEFAULT 0,
-    payout_amount INTEGER NOT NULL DEFAULT 0,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  id TEXT PRIMARY KEY,
+  rider_id TEXT REFERENCES riders(id) ON DELETE CASCADE,
+  rider_name TEXT NOT NULL,
+  nominee_name TEXT NOT NULL,
+  payout_amount NUMERIC NOT NULL,
+  ai_verification TEXT NOT NULL,
+  status TEXT DEFAULT 'APPROVED FOR INSTANT PAYOUT',
+  created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_micro_tx_rider_ts ON micro_transactions (rider_id, timestamp DESC);
-CREATE INDEX IF NOT EXISTS idx_claims_rider_ts ON claims (rider_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_micro_tx_rider_created ON micro_transactions (rider_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_claims_rider_created ON claims (rider_id, created_at DESC);

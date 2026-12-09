@@ -1,0 +1,465 @@
+"""Database layer for SBI Life Sachet Kavach (Supabase client + automatic SQLite fallback)."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+from supabase import Client, create_client
+
+from .config import Settings, get_settings
+
+load_dotenv()
+
+SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+
+_settings = get_settings()
+SUPABASE_URL = _settings.supabase_url or os.getenv("SUPABASE_URL", "")
+SUPABASE_KEY = _settings.supabase_key or os.getenv("SUPABASE_KEY", "")
+
+supabase: Client | None = None
+if _settings.supabase_enabled:
+    try:
+        supabase = create_client(_settings.supabase_url, _settings.supabase_key)
+    except Exception:
+        supabase = None
+
+
+def validate_identifier(value: str, label: str = "id") -> str:
+    cleaned = (value or "").strip()
+    if not SAFE_IDENTIFIER_RE.match(cleaned):
+        raise ValueError(f"Invalid {label} format.")
+    return cleaned
+
+
+class SachetKavachDB:
+    """Repository backed by Supabase when configured, or local SQLite matching schema.sql."""
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or get_settings()
+        self.client: Client | None = None
+        if self.settings.supabase_enabled:
+            if (
+                supabase is not None
+                and self.settings.supabase_url == _settings.supabase_url
+                and self.settings.supabase_key == _settings.supabase_key
+            ):
+                self.client = supabase
+            else:
+                try:
+                    self.client = create_client(self.settings.supabase_url, self.settings.supabase_key)
+                except Exception:
+                    self.client = None
+
+    @property
+    def storage_mode(self) -> str:
+        return "supabase" if self.client is not None else "sqlite-local"
+
+    def _connect_sqlite(self) -> sqlite3.Connection:
+        self.settings.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.settings.sqlite_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        return conn
+
+    def _init_sqlite_sync(self) -> None:
+        with self._connect_sqlite() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS riders (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    age INTEGER NOT NULL,
+                    nominee_name TEXT NOT NULL,
+                    nominee_relation TEXT NOT NULL,
+                    total_earnings REAL NOT NULL DEFAULT 0,
+                    total_premium_paid REAL NOT NULL DEFAULT 0,
+                    active_cover INTEGER NOT NULL DEFAULT 200000,
+                    policy_status TEXT NOT NULL DEFAULT 'ACTIVE',
+                    rides_completed INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS micro_transactions (
+                    id TEXT PRIMARY KEY,
+                    rider_id TEXT NOT NULL REFERENCES riders(id) ON DELETE CASCADE,
+                    ride_earning REAL NOT NULL,
+                    premium_deducted REAL NOT NULL,
+                    risk_level TEXT NOT NULL,
+                    cover_granted INTEGER NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS claims (
+                    id TEXT PRIMARY KEY,
+                    rider_id TEXT NOT NULL REFERENCES riders(id) ON DELETE CASCADE,
+                    rider_name TEXT NOT NULL,
+                    nominee_name TEXT NOT NULL,
+                    payout_amount INTEGER NOT NULL,
+                    ai_verification TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'APPROVED FOR INSTANT PAYOUT',
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+            count = conn.execute("SELECT COUNT(*) FROM riders").fetchone()[0]
+            if count == 0:
+                now = datetime.now(timezone.utc)
+                conn.execute(
+                    """
+                    INSERT INTO riders (
+                        id, name, age, nominee_name, nominee_relation,
+                        total_earnings, total_premium_paid, active_cover,
+                        policy_status, rides_completed, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "RIDER-101",
+                        "Ramesh Kumar",
+                        27,
+                        "Sunita Devi",
+                        "Wife",
+                        450.0,
+                        18.0,
+                        300000,
+                        "ACTIVE",
+                        6,
+                        (now - timedelta(days=5)).isoformat(),
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO micro_transactions (
+                        id, rider_id, ride_earning, premium_deducted,
+                        risk_level, cover_granted, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "TXN-1001",
+                        "RIDER-101",
+                        75.0,
+                        3.0,
+                        "NORMAL SHIFT",
+                        300000,
+                        (now - timedelta(hours=3)).isoformat(),
+                    ),
+                )
+            conn.commit()
+
+    async def init_db(self) -> None:
+        if self.client is None:
+            await asyncio.to_thread(self._init_sqlite_sync)
+
+    @staticmethod
+    def _normalize_rider(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": str(row["id"]),
+            "name": str(row["name"]),
+            "age": int(row["age"]),
+            "nominee_name": str(row["nominee_name"]),
+            "nominee_relation": str(row["nominee_relation"]),
+            "total_earnings": round(float(row.get("total_earnings") or 0.0), 2),
+            "total_premium_paid": round(float(row.get("total_premium_paid") or 0.0), 2),
+            "active_cover": int(float(row.get("active_cover") or 200000)),
+            "policy_status": str(row.get("policy_status") or "ACTIVE"),
+            "rides_completed": int(row.get("rides_completed") or 0),
+            "created_at": str(row.get("created_at") or datetime.now(timezone.utc).isoformat()),
+        }
+
+    @staticmethod
+    def _normalize_txn(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": str(row["id"]),
+            "rider_id": str(row["rider_id"]),
+            "ride_earning": round(float(row["ride_earning"]), 2),
+            "premium_deducted": round(float(row["premium_deducted"]), 2),
+            "risk_level": str(row["risk_level"]),
+            "cover_granted": int(float(row["cover_granted"])),
+            "created_at": str(row.get("created_at") or datetime.now(timezone.utc).isoformat()),
+        }
+
+    @staticmethod
+    def _normalize_claim(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": str(row["id"]),
+            "rider_id": str(row["rider_id"]),
+            "rider_name": str(row["rider_name"]),
+            "nominee_name": str(row["nominee_name"]),
+            "payout_amount": int(float(row["payout_amount"])),
+            "ai_verification": str(row["ai_verification"]),
+            "status": str(row.get("status") or "APPROVED FOR INSTANT PAYOUT"),
+            "created_at": str(row.get("created_at") or datetime.now(timezone.utc).isoformat()),
+        }
+
+    async def insert_rider(self, rider: dict[str, Any]) -> dict[str, Any]:
+        if self.client is not None:
+            def _exec():
+                res = self.client.table("riders").insert(rider).execute()
+                return res.data[0] if res.data else rider
+
+            created = await asyncio.to_thread(_exec)
+            return self._normalize_rider(created)
+
+        def _sqlite_exec() -> dict[str, Any]:
+            now_iso = rider.get("created_at") or datetime.now(timezone.utc).isoformat()
+            payload = {**rider, "created_at": now_iso}
+            with self._connect_sqlite() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    INSERT INTO riders (
+                        id, name, age, nominee_name, nominee_relation,
+                        total_earnings, total_premium_paid, active_cover,
+                        policy_status, rides_completed, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        payload["id"],
+                        payload["name"],
+                        int(payload["age"]),
+                        payload["nominee_name"],
+                        payload["nominee_relation"],
+                        float(payload["total_earnings"]),
+                        float(payload["total_premium_paid"]),
+                        int(payload["active_cover"]),
+                        payload["policy_status"],
+                        int(payload["rides_completed"]),
+                        payload["created_at"],
+                    ),
+                )
+                conn.commit()
+            return self._normalize_rider(payload)
+
+        return await asyncio.to_thread(_sqlite_exec)
+
+    async def get_rider(self, rider_id: str) -> dict[str, Any] | None:
+        safe_id = validate_identifier(rider_id, "rider_id")
+        if self.client is not None:
+            def _exec():
+                res = self.client.table("riders").select("*").eq("id", safe_id).execute()
+                return res.data[0] if res.data else None
+
+            row = await asyncio.to_thread(_exec)
+            return self._normalize_rider(row) if row else None
+
+        def _sqlite_exec():
+            with self._connect_sqlite() as conn:
+                row = conn.execute("SELECT * FROM riders WHERE id = ?", (safe_id,)).fetchone()
+                return self._normalize_rider(dict(row)) if row else None
+
+        return await asyncio.to_thread(_sqlite_exec)
+
+    async def complete_ride_atomic(
+        self,
+        rider_id: str,
+        ride_earning: float,
+        deduction: float,
+        risk_level: str,
+        cover_granted: int,
+        txn_id: str,
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        safe_id = validate_identifier(rider_id, "rider_id")
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        if self.client is not None:
+            def _exec():
+                res = self.client.table("riders").select("*").eq("id", safe_id).execute()
+                if not res.data:
+                    return None
+                rider = res.data[0]
+                updated_fields = {
+                    "total_earnings": round(float(rider["total_earnings"]) + ride_earning, 2),
+                    "total_premium_paid": round(float(rider["total_premium_paid"]) + deduction, 2),
+                    "active_cover": int(cover_granted),
+                    "rides_completed": int(rider["rides_completed"]) + 1,
+                }
+                self.client.table("riders").update(updated_fields).eq("id", safe_id).execute()
+                txn_row = {
+                    "id": txn_id,
+                    "rider_id": safe_id,
+                    "ride_earning": ride_earning,
+                    "premium_deducted": deduction,
+                    "risk_level": risk_level,
+                    "cover_granted": cover_granted,
+                    "created_at": now_iso,
+                }
+                self.client.table("micro_transactions").insert(txn_row).execute()
+                return (
+                    self._normalize_rider({**rider, **updated_fields}),
+                    self._normalize_txn(txn_row),
+                )
+
+            return await asyncio.to_thread(_exec)
+
+        def _sqlite_exec():
+            with self._connect_sqlite() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT * FROM riders WHERE id = ?", (safe_id,)).fetchone()
+                if not row:
+                    conn.rollback()
+                    return None
+                rider = dict(row)
+                new_earnings = round(float(rider["total_earnings"]) + ride_earning, 2)
+                new_premium = round(float(rider["total_premium_paid"]) + deduction, 2)
+                new_rides = int(rider["rides_completed"]) + 1
+                conn.execute(
+                    """
+                    UPDATE riders
+                    SET total_earnings = ?, total_premium_paid = ?, active_cover = ?, rides_completed = ?
+                    WHERE id = ?
+                    """,
+                    (new_earnings, new_premium, int(cover_granted), new_rides, safe_id),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO micro_transactions (
+                        id, rider_id, ride_earning, premium_deducted,
+                        risk_level, cover_granted, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (txn_id, safe_id, ride_earning, deduction, risk_level, int(cover_granted), now_iso),
+                )
+                conn.commit()
+                updated_rider = self._normalize_rider(
+                    {
+                        **rider,
+                        "total_earnings": new_earnings,
+                        "total_premium_paid": new_premium,
+                        "active_cover": int(cover_granted),
+                        "rides_completed": new_rides,
+                    }
+                )
+                txn = self._normalize_txn(
+                    {
+                        "id": txn_id,
+                        "rider_id": safe_id,
+                        "ride_earning": ride_earning,
+                        "premium_deducted": deduction,
+                        "risk_level": risk_level,
+                        "cover_granted": int(cover_granted),
+                        "created_at": now_iso,
+                    }
+                )
+                return updated_rider, txn
+
+        return await asyncio.to_thread(_sqlite_exec)
+
+    async def insert_claim(self, claim: dict[str, Any]) -> dict[str, Any]:
+        now_iso = claim.get("created_at") or datetime.now(timezone.utc).isoformat()
+        payload = {**claim, "created_at": now_iso}
+        if self.client is not None:
+            def _exec():
+                res = self.client.table("claims").insert(payload).execute()
+                return res.data[0] if res.data else payload
+
+            created = await asyncio.to_thread(_exec)
+            return self._normalize_claim(created)
+
+        def _sqlite_exec():
+            with self._connect_sqlite() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    INSERT INTO claims (
+                        id, rider_id, rider_name, nominee_name,
+                        payout_amount, ai_verification, status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        payload["id"],
+                        payload["rider_id"],
+                        payload["rider_name"],
+                        payload["nominee_name"],
+                        int(payload["payout_amount"]),
+                        payload["ai_verification"],
+                        payload["status"],
+                        payload["created_at"],
+                    ),
+                )
+                conn.commit()
+            return self._normalize_claim(payload)
+
+        return await asyncio.to_thread(_sqlite_exec)
+
+    async def get_rider_transactions(self, rider_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        safe_id = validate_identifier(rider_id, "rider_id")
+        if self.client is not None:
+            def _exec():
+                res = (
+                    self.client.table("micro_transactions")
+                    .select("*")
+                    .eq("rider_id", safe_id)
+                    .order("created_at", desc=True)
+                    .limit(limit)
+                    .execute()
+                )
+                return [self._normalize_txn(r) for r in (res.data or [])]
+
+            return await asyncio.to_thread(_exec)
+
+        def _sqlite_exec():
+            with self._connect_sqlite() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM micro_transactions WHERE rider_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (safe_id, limit),
+                ).fetchall()
+                return [self._normalize_txn(dict(r)) for r in rows]
+
+        return await asyncio.to_thread(_sqlite_exec)
+
+    async def get_dashboard_data(self) -> dict[str, Any]:
+        if self.client is not None:
+            def _exec():
+                riders = (
+                    self.client.table("riders")
+                    .select("*")
+                    .order("created_at", desc=True)
+                    .execute()
+                    .data
+                    or []
+                )
+                txns = (
+                    self.client.table("micro_transactions")
+                    .select("*")
+                    .order("created_at", desc=True)
+                    .limit(20)
+                    .execute()
+                    .data
+                    or []
+                )
+                claims = (
+                    self.client.table("claims")
+                    .select("*")
+                    .order("created_at", desc=True)
+                    .execute()
+                    .data
+                    or []
+                )
+                return {
+                    "riders": [self._normalize_rider(r) for r in riders],
+                    "transactions": [self._normalize_txn(t) for t in txns],
+                    "claims": [self._normalize_claim(c) for c in claims],
+                }
+
+            return await asyncio.to_thread(_exec)
+
+        def _sqlite_exec():
+            with self._connect_sqlite() as conn:
+                riders = conn.execute("SELECT * FROM riders ORDER BY created_at DESC").fetchall()
+                txns = conn.execute(
+                    "SELECT * FROM micro_transactions ORDER BY created_at DESC LIMIT 20"
+                ).fetchall()
+                claims = conn.execute("SELECT * FROM claims ORDER BY created_at DESC").fetchall()
+                return {
+                    "riders": [self._normalize_rider(dict(r)) for r in riders],
+                    "transactions": [self._normalize_txn(dict(t)) for t in txns],
+                    "claims": [self._normalize_claim(dict(c)) for c in claims],
+                }
+
+        return await asyncio.to_thread(_sqlite_exec)
