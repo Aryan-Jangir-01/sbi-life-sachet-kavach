@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -61,12 +62,24 @@ def get_settings(
     raw_cors = os.getenv("CORS_ORIGINS", "*")
     cors_origins = [origin.strip() for origin in raw_cors.split(",") if origin.strip()] or ["*"]
 
+    is_serverless = bool(os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"))
+    default_db_path = (
+        Path(tempfile.gettempdir()) / "sachet_kavach.db"
+        if is_serverless
+        else BACKEND_DIR / "data" / "sachet_kavach.db"
+    )
+    default_uploads_dir = (
+        Path(tempfile.gettempdir()) / "sachet_uploads"
+        if is_serverless
+        else BACKEND_DIR / "uploads"
+    )
+
     resolved_db = (
         Path(db_path)
         if db_path
-        else Path(os.getenv("SQLITE_DB_PATH") or (BACKEND_DIR / "data" / "sachet_kavach.db"))
+        else Path(os.getenv("SQLITE_DB_PATH") or default_db_path)
     )
-    resolved_uploads = Path(uploads_dir) if uploads_dir else BACKEND_DIR / "uploads"
+    resolved_uploads = Path(uploads_dir) if uploads_dir else default_uploads_dir
     resolved_frontend_dist = (
         Path(frontend_dist_dir)
         if frontend_dist_dir
