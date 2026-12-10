@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from dotenv import load_dotenv
+import certifi
 from pymongo import ASCENDING, DESCENDING, MongoClient, ReturnDocument
 from supabase import Client, create_client
 
@@ -46,17 +47,19 @@ class SachetKavachDB:
         self.mongo_client: MongoClient | None = None
         self.mongo_db: Any = mongo_db
         self.client: Client | None = None
+        self.storage_error: str | None = None
 
         if self.mongo_db is None and self.settings.mongodb_enabled:
             try:
-                self.mongo_client = MongoClient(
-                    self.settings.mongodb_uri,
-                    serverSelectionTimeoutMS=5000,
-                )
+                mongo_kwargs: dict[str, Any] = {"serverSelectionTimeoutMS": 5000}
+                if self.settings.mongodb_uri.startswith("mongodb+srv://") or "tls=true" in self.settings.mongodb_uri.lower():
+                    mongo_kwargs["tlsCAFile"] = certifi.where()
+                self.mongo_client = MongoClient(self.settings.mongodb_uri, **mongo_kwargs)
                 self.mongo_db = self.mongo_client[self.settings.mongodb_db_name]
-            except Exception:
+            except Exception as exc:
                 self.mongo_client = None
                 self.mongo_db = None
+                self.storage_error = re.sub(r"://[^@]+@", "://<REDACTED>@", str(exc))
 
         if self.mongo_db is None and self.settings.supabase_enabled:
             if (

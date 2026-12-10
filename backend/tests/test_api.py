@@ -8,7 +8,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from backend.app.config import FRONTEND_DIST_DIR, Settings
+from backend.app.config import FRONTEND_DIST_DIR, Settings, normalize_mongodb_uri
 from backend.app.database import SachetKavachDB
 from backend.app.main import create_app
 from backend.app.services.risk_engine import ShiftRiskEngine, calculate_dynamic_cover
@@ -466,3 +466,14 @@ def test_mongodb_repository_adapter_crud_and_atomic_ride(tmp_path: Path) -> None
         assert len(dash["claims"]) == 1
 
     asyncio.run(_run())
+
+
+def test_normalize_mongodb_uri_escapes_special_chars() -> None:
+    raw = "mongodb+srv://sachet_user:Pass@word#123@cluster0.example.mongodb.net/?retryWrites=true"
+    normalized = normalize_mongodb_uri(raw)
+    assert normalized == (
+        "mongodb+srv://sachet_user:Pass%40word%23123@cluster0.example.mongodb.net/?retryWrites=true"
+    )
+    already_clean = "mongodb+srv://sachet_user:SimplePass123@cluster0.example.mongodb.net/?retryWrites=true"
+    assert normalize_mongodb_uri(already_clean) == already_clean
+    assert normalize_mongodb_uri("your_mongodb_atlas_uri_here") == ""

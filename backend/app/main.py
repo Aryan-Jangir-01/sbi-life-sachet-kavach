@@ -126,6 +126,7 @@ def create_app(
             "mongodb_connected": db.storage_mode == "mongodb",
             "supabase_connected": db.storage_mode == "supabase",
             "storage_mode": db.storage_mode,
+            "storage_error": db.storage_error,
             "gemini_connected": resolved_settings.gemini_enabled,
             "ai_mode": "gemini-2.5-flash" if resolved_settings.gemini_enabled else "local-fallback",
             "ml_model": risk_engine.model_name,

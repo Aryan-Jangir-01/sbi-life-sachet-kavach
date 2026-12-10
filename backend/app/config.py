@@ -7,6 +7,7 @@ import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import quote_plus, unquote
 
 from dotenv import load_dotenv
 
@@ -30,6 +31,43 @@ _PLACEHOLDERS = {
 def _clean_secret(value: str | None) -> str:
     cleaned = (value or "").strip()
     return "" if cleaned in _PLACEHOLDERS else cleaned
+
+
+def normalize_mongodb_uri(uri: str | None) -> str:
+    """Ensure username/password in mongodb:// or mongodb+srv:// URIs are RFC 3986 escaped."""
+    cleaned = _clean_secret(uri)
+    if not cleaned.startswith(("mongodb://", "mongodb+srv://")):
+        return cleaned
+
+    try:
+        from pymongo.uri_parser import parse_uri
+
+        parse_uri(cleaned)
+        return cleaned
+    except Exception:
+        pass
+
+    scheme, rest = cleaned.split("://", 1)
+    if "/" in rest:
+        authority, tail = rest.split("/", 1)
+        suffix = f"/{tail}"
+    elif "?" in rest:
+        authority, tail = rest.split("?", 1)
+        suffix = f"?{tail}"
+    else:
+        authority, suffix = rest, ""
+
+    if "@" not in authority:
+        return cleaned
+
+    creds, host = authority.rsplit("@", 1)
+    if ":" not in creds:
+        return f"{scheme}://{quote_plus(unquote(creds))}@{host}{suffix}"
+
+    raw_user, raw_pass = creds.split(":", 1)
+    safe_user = quote_plus(unquote(raw_user))
+    safe_pass = quote_plus(unquote(raw_pass))
+    return f"{scheme}://{safe_user}:{safe_pass}@{host}{suffix}"
 
 
 @dataclass(frozen=True)
@@ -100,7 +138,7 @@ def get_settings(
 
     return Settings(
         gemini_api_key=_clean_secret(os.getenv("GEMINI_API_KEY")),
-        mongodb_uri=_clean_secret(os.getenv("MONGODB_URI")),
+        mongodb_uri=normalize_mongodb_uri(os.getenv("MONGODB_URI")),
         mongodb_db_name=mongodb_db_name,
         supabase_url=_clean_secret(os.getenv("SUPABASE_URL")),
         supabase_key=supabase_key,
