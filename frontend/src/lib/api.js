@@ -1,12 +1,19 @@
 import {
+  downloadCoiCertificate,
   staticCompleteRide,
+  staticGetActuarialMetrics,
   staticGetDashboard,
   staticGetHealth,
   staticGetRiderTransactions,
   staticGetWeatherPreview,
   staticOnboardVoice,
+  staticParseClaimVoice,
+  staticRunActuarialStressTest,
   staticSampleCertificateBlob,
+  staticSampleKycFile,
+  staticSimulateWhatsApp,
   staticVerifyClaim,
+  staticVerifyCoiQr,
 } from "@/lib/staticEngine";
 
 export const API_BASE_URL = (
@@ -150,20 +157,145 @@ export async function fetchSampleCertificateBlob(
   return response.blob();
 }
 
+export { downloadCoiCertificate };
+
+export async function getActuarialMetrics() {
+  if (useStaticSandbox()) return staticGetActuarialMetrics();
+  return requestJson("/actuarial/metrics");
+}
+
+export async function runActuarialStressTest(payload) {
+  if (useStaticSandbox()) return staticRunActuarialStressTest(payload);
+  return requestJson("/actuarial/stress-test", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function getCoiPdfUrl(riderId) {
+  return `${API_BASE_URL}/riders/${encodeURIComponent(String(riderId || ""))}/coi.pdf`;
+}
+
+export async function downloadRiderCoi(rider) {
+  const riderObj = typeof rider === "string" ? { id: rider } : rider;
+  const riderId = riderObj?.id;
+  if (!riderId) {
+    throw new ApiError(400, "Rider ID is required to download Certificate of Insurance.");
+  }
+
+  if (useStaticSandbox()) {
+    return downloadCoiCertificate(riderObj);
+  }
+
+  const url = getCoiPdfUrl(riderId);
+  let response;
+  try {
+    response = await fetch(url);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Network error";
+    throw new ApiError(0, `Unable to download COI PDF: ${msg}`);
+  }
+  if (!response.ok) {
+    throw new ApiError(response.status, `Failed to download COI PDF (${response.status})`);
+  }
+
+  const blob = await response.blob();
+  const filename = `SBI-Life-Sachet-Kavach-COI-${riderId}.pdf`;
+  if (typeof document !== "undefined" && typeof URL !== "undefined") {
+    const objUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = objUrl;
+    link.download = filename;
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(objUrl), 1200);
+  }
+  return {
+    filename,
+    mode: "live-pdf",
+    rider_id: riderId,
+  };
+}
+
+export async function verifyCoiQr(riderId, sig) {
+  if (useStaticSandbox()) return staticVerifyCoiQr(riderId, sig);
+  const params = new URLSearchParams({
+    rider_id: String(riderId || ""),
+  });
+  if (sig !== undefined && sig !== null && String(sig).trim()) {
+    params.set("sig", String(sig).trim());
+  }
+  return requestJson(`/coi/verify?${params.toString()}`);
+}
+
+export async function simulateWhatsApp(payload) {
+  if (useStaticSandbox()) return staticSimulateWhatsApp(payload);
+  return requestJson("/whatsapp/simulate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function parseClaimVoice(payload) {
+  if (useStaticSandbox()) return staticParseClaimVoice(payload);
+  return requestJson("/parse-claim-voice", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchSampleKycFile(riderId) {
+  if (useStaticSandbox()) return staticSampleKycFile(riderId);
+  const params = new URLSearchParams({
+    rider_id: String(riderId || "RIDER-101"),
+  });
+  const url = `${API_BASE_URL}/sample-kyc?${params.toString()}`;
+  let response;
+  try {
+    response = await fetch(url);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Network error";
+    throw new ApiError(0, `Unable to fetch sample nominee KYC: ${msg}`);
+  }
+  if (!response.ok) {
+    throw new ApiError(response.status, `Failed to load sample nominee KYC (${response.status})`);
+  }
+  const blob = await response.blob();
+  return new File([blob], "sample-nominee-kyc.png", {
+    type: blob.type || "image/png",
+  });
+}
+
 export async function verifyClaim({
   riderId,
   claimType = "DEATH",
   incidentDate,
   document,
+  documentFile,
+  kycDocument,
+  kycDocumentFile,
+  upiVpa,
+  claimVoiceTranscript,
 }) {
   const normalizedType =
     String(claimType || "DEATH").toUpperCase() === "PTD" ? "PTD" : "DEATH";
+  const resolvedDoc = documentFile ?? document;
+  const resolvedKyc = kycDocumentFile ?? kycDocument;
+
   if (useStaticSandbox()) {
     return staticVerifyClaim({
       riderId,
       claimType: normalizedType,
       incidentDate,
-      document,
+      documentFile: resolvedDoc,
+      kycDocumentFile: resolvedKyc,
+      upiVpa,
+      claimVoiceTranscript,
     });
   }
   const formData = new FormData();
@@ -172,8 +304,17 @@ export async function verifyClaim({
   if (incidentDate && String(incidentDate).trim()) {
     formData.append("incident_date", String(incidentDate).trim());
   }
-  if (document) {
-    formData.append("document", document);
+  if (resolvedDoc) {
+    formData.append("document", resolvedDoc);
+  }
+  if (resolvedKyc) {
+    formData.append("kyc_document", resolvedKyc);
+  }
+  if (upiVpa && String(upiVpa).trim()) {
+    formData.append("upi_vpa", String(upiVpa).trim());
+  }
+  if (claimVoiceTranscript && String(claimVoiceTranscript).trim()) {
+    formData.append("claim_voice_transcript", String(claimVoiceTranscript).trim());
   }
   return requestJson("/verify-claim", {
     method: "POST",

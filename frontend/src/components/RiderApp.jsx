@@ -3,15 +3,18 @@ import {
   Activity,
   AlertTriangle,
   Award,
+  BadgeCheck,
   CheckCircle2,
   CloudRain,
   Compass,
   Cpu,
+  Download,
   History,
   Loader2,
   MapPin,
   Moon,
   Navigation,
+  QrCode,
   ShieldCheck,
   Sun,
   Wallet,
@@ -20,9 +23,12 @@ import {
 } from "lucide-react";
 import {
   completeRide,
+  downloadRiderCoi,
   getRiderTransactions,
   getWeatherPreview,
+  verifyCoiQr,
 } from "@/lib/api";
+import { computeStaticCoiSig } from "@/lib/staticEngine";
 import {
   CITY_HUBS,
   COVER_TIERS,
@@ -41,6 +47,44 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
+
+const DEFAULT_COI_HMAC_SECRET = "SBI-LIFE-SACHET-KAVACH-COI-HMAC-V1-2026";
+
+function isStaticSandboxMode() {
+  if (import.meta.env.VITE_STATIC_FALLBACK === "true") return true;
+  if (typeof window !== "undefined" && window.location.hostname.endsWith(".github.io")) {
+    return true;
+  }
+  return false;
+}
+
+async function computeExpectedCoiSig(rider) {
+  if (!rider?.id) return "";
+  const activeCover = Math.round(Number(rider.active_cover || 0));
+  const policyStatus = String(rider.policy_status || "ACTIVE").trim().toUpperCase();
+  if (isStaticSandboxMode() || typeof window === "undefined" || !window.crypto?.subtle) {
+    return computeStaticCoiSig(rider.id, activeCover, policyStatus);
+  }
+  const encoder = new TextEncoder();
+  const key = await window.crypto.subtle.importKey(
+    "raw",
+    encoder.encode(DEFAULT_COI_HMAC_SECRET),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const payload = `${String(rider.id).trim()}|${activeCover}|${policyStatus}`;
+  const signature = await window.crypto.subtle.sign(
+    "HMAC",
+    key,
+    encoder.encode(payload)
+  );
+  return Array.from(new Uint8Array(signature))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("")
+    .toUpperCase()
+    .slice(0, 16);
+}
 
 /** Parse and clamp an ML risk score into [0, 1], returning null when absent or invalid. */
 function parseRiskScore(value) {
@@ -72,10 +116,110 @@ export function RiderApp({
   const [weatherPreview, setWeatherPreview] = useState(null);
   const [loadingWeather, setLoadingWeather] = useState(false);
 
+  const [downloadingCoi, setDownloadingCoi] = useState(false);
+  const [coiFeedback, setCoiFeedback] = useState(null);
+  const [coiError, setCoiError] = useState(null);
+  const [qrSealStatus, setQrSealStatus] = useState({
+    loading: false,
+    valid: null,
+    sig: "",
+    message: "",
+    error: null,
+  });
+
   useEffect(() => {
     setRideFeedback(null);
     setRideError(null);
+    setCoiFeedback(null);
+    setCoiError(null);
   }, [selectedRider?.id]);
+
+  const verifySelectedRiderSeal = useCallback(async (rider, explicitSig) => {
+    if (!rider?.id) {
+      setQrSealStatus({
+        loading: false,
+        valid: null,
+        sig: "",
+        message: "",
+        error: null,
+      });
+      return;
+    }
+    setQrSealStatus((prev) => ({ ...prev, loading: true, error: null }));
+    try {
+      const sig = explicitSig || (await computeExpectedCoiSig(rider));
+      const res = await verifyCoiQr(rider.id, sig);
+      setQrSealStatus({
+        loading: false,
+        valid: Boolean(res?.valid),
+        sig: res?.sig || sig,
+        message:
+          res?.message ||
+          (res?.valid
+            ? "HMAC QR seal verified against SBI Life Sachet Kavach registry."
+            : "COI QR signature requires server verification."),
+        error: null,
+      });
+    } catch (err) {
+      const fallbackSig = explicitSig || computeStaticCoiSig(
+        rider.id,
+        rider.active_cover,
+        rider.policy_status
+      );
+      setQrSealStatus({
+        loading: false,
+        valid: null,
+        sig: fallbackSig,
+        message: "",
+        error: err instanceof Error ? err.message : "Unable to verify QR seal.",
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!selectedRider?.id || !backendOnline) {
+      setQrSealStatus({
+        loading: false,
+        valid: null,
+        sig: "",
+        message: "",
+        error: null,
+      });
+      return;
+    }
+    void verifySelectedRiderSeal(selectedRider);
+  }, [
+    selectedRider?.id,
+    selectedRider?.active_cover,
+    selectedRider?.policy_status,
+    backendOnline,
+    verifySelectedRiderSeal,
+  ]);
+
+  const handleDownloadCoi = async () => {
+    if (!selectedRider?.id || downloadingCoi) return;
+    setDownloadingCoi(true);
+    setCoiError(null);
+    setCoiFeedback(null);
+    try {
+      const info = await downloadRiderCoi(selectedRider);
+      setCoiFeedback({
+        filename:
+          info?.filename || `SBI-Life-Sachet-Kavach-COI-${selectedRider.id}.pdf`,
+        mode: info?.mode || "live-pdf",
+        sig: info?.sig || "",
+      });
+      await verifySelectedRiderSeal(selectedRider, info?.sig);
+    } catch (err) {
+      setCoiError(
+        err instanceof Error
+          ? err.message
+          : "Unable to download Certificate of Insurance (QR PDF)."
+      );
+    } finally {
+      setDownloadingCoi(false);
+    }
+  };
 
   const loadTransactions = useCallback(async (riderId) => {
     setLoadingTxns(true);
@@ -293,6 +437,30 @@ export function RiderApp({
                       : "ACTIVE"}
                   </span>
                 </div>
+
+                {selectedRider && (
+                  <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-white/15 pt-2.5">
+                    <span className="inline-flex items-center gap-1 text-[10px] font-medium text-white/90">
+                      <QrCode className="h-3 w-3 text-emerald-200" />
+                      {qrSealStatus.valid
+                        ? `HMAC Seal ${qrSealStatus.sig} Verified`
+                        : "COI QR PDF Ready"}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={downloadingCoi || !backendOnline}
+                      onClick={() => void handleDownloadCoi()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-white/20 px-2.5 py-1 text-[10px] font-bold text-white shadow-sm backdrop-blur-sm transition-colors hover:bg-white/30 disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {downloadingCoi ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Download className="h-3 w-3" />
+                      )}
+                      Download COI (QR PDF)
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Rain / Night Shift Toggle + Complete Delivery */}
@@ -823,6 +991,112 @@ export function RiderApp({
                       {formatINR(selectedRider.total_earnings)}
                     </p>
                   </div>
+                </div>
+
+                {/* COI QR PDF ACTION & HMAC SEAL VERIFICATION */}
+                <div className="rounded-2xl border border-indigo-200/80 bg-white p-3.5 shadow-sm">
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0F1E46]">
+                          <QrCode className="h-4 w-4 text-[#1E3A8A]" />
+                          Official Certificate of Insurance (COI)
+                        </span>
+                        {qrSealStatus.loading ? (
+                          <Badge variant="default" className="text-[10px]">
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                            Verifying HMAC Seal...
+                          </Badge>
+                        ) : qrSealStatus.valid ? (
+                          <Badge variant="emerald" className="text-[10px]">
+                            <BadgeCheck className="h-3 w-3 text-[#059669]" />
+                            HMAC QR Seal Verified
+                          </Badge>
+                        ) : qrSealStatus.valid === false ? (
+                          <Badge variant="amber" className="text-[10px]">
+                            <AlertTriangle className="h-3 w-3 text-[#D97706]" />
+                            QR Seal Mismatch
+                          </Badge>
+                        ) : (
+                          <Badge variant="outline" className="text-[10px]">
+                            HMAC-SHA256 Signed PDF
+                          </Badge>
+                        )}
+                      </div>
+
+                      <p className="text-[11px] text-slate-500">
+                        {qrSealStatus.message ||
+                          "Download tamper-evident COI with Section-39 nominee details and scannable HMAC QR verification seal."}
+                      </p>
+                      {qrSealStatus.sig && (
+                        <p className="font-mono text-[10px] text-slate-500">
+                          Seal Token:{" "}
+                          <span className="font-bold text-[#0F1E46]">
+                            {qrSealStatus.sig}
+                          </span>
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={qrSealStatus.loading || !backendOnline}
+                        onClick={() => void verifySelectedRiderSeal(selectedRider)}
+                        className="border-indigo-200 text-xs text-[#0F1E46] hover:bg-indigo-50"
+                      >
+                        <QrCode className="h-3.5 w-3.5 text-[#1E3A8A]" />
+                        Re-Verify Seal
+                      </Button>
+
+                      <Button
+                        type="button"
+                        variant="primary"
+                        size="md"
+                        disabled={downloadingCoi || !backendOnline}
+                        onClick={() => void handleDownloadCoi()}
+                        className="font-bold shadow-sm"
+                      >
+                        {downloadingCoi ? (
+                          <>
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                            Generating COI...
+                          </>
+                        ) : (
+                          <>
+                            <Download className="h-4 w-4 text-emerald-300" />
+                            Download COI (QR PDF)
+                          </>
+                        )}
+                      </Button>
+                    </div>
+                  </div>
+
+                  {coiFeedback && (
+                    <div className="animate-fade-slide-up mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+                      <span className="flex items-center gap-1.5 font-semibold">
+                        <CheckCircle2 className="h-4 w-4 shrink-0 text-[#059669]" />
+                        {coiFeedback.mode === "live-pdf"
+                          ? `Downloaded Official QR PDF: ${coiFeedback.filename}`
+                          : `Downloaded COI Certificate Card: ${coiFeedback.filename}`}
+                      </span>
+                      <span className="font-mono text-[10px] font-bold text-emerald-800">
+                        {qrSealStatus.valid
+                          ? `HMAC SEAL VERIFIED (${qrSealStatus.sig})`
+                          : coiFeedback.sig
+                            ? `SEAL: ${coiFeedback.sig}`
+                            : "HMAC SIGNED"}
+                      </span>
+                    </div>
+                  )}
+
+                  {coiError && (
+                    <div className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                      {coiError}
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">

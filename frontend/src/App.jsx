@@ -5,6 +5,7 @@ import { AdminBoard } from "@/components/AdminBoard";
 import { ClaimSetu } from "@/components/ClaimSetu";
 import { Navbar } from "@/components/Navbar";
 import { RiderApp } from "@/components/RiderApp";
+import { WhatsAppBot } from "@/components/WhatsAppBot";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 
@@ -162,6 +163,18 @@ export function App() {
               backendOnline={backendOnline}
               refreshing={refreshingDashboard}
               onRefresh={() => void syncDashboard()}
+            />
+          </TabsContent>
+
+          <TabsContent value="whatsapp">
+            <WhatsAppBot
+              selectedRider={selectedRider}
+              riders={riders}
+              backendOnline={backendOnline}
+              onSelectRider={setSelectedRiderId}
+              onRiderUpdated={handleRiderUpdated}
+              onDataChanged={() => void syncDashboard()}
+              onOpenClaimTab={() => setActiveTab("claim")}
             />
           </TabsContent>
         </Tabs>

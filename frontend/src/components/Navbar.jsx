@@ -5,6 +5,7 @@ import {
   Cpu,
   Database,
   HeartHandshake,
+  MessageCircle,
   RefreshCw,
   ShieldCheck,
   Smartphone,
@@ -19,6 +20,7 @@ const NAV_TABS = [
   { id: "rider", label: "Gig-Worker App", icon: Smartphone },
   { id: "claim", label: "Claim Setu", icon: HeartHandshake },
   { id: "insurer", label: "SBI Life Dashboard", icon: BarChart3 },
+  { id: "whatsapp", label: "WhatsApp Bot", icon: MessageCircle },
 ];
 
 export function Navbar({
@@ -147,7 +149,7 @@ export function Navbar({
 
       <div className="border-t border-white/10 bg-[#0B1736]">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-2 sm:px-6">
-          <nav aria-label="Command Center Tabs">
+          <nav aria-label="Command Center Tabs" className="max-w-full">
             <div
               role="tablist"
               aria-label="Workspace sections"
@@ -164,22 +166,22 @@ export function Navbar({
                     aria-selected={isActive}
                     onClick={() => onSelectTab(tab.id)}
                     className={cn(
-                      "inline-flex items-center gap-2 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-all duration-150 sm:text-sm",
+                      "inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition-all duration-150 sm:gap-2 sm:px-3.5 sm:text-sm",
                       isActive
                         ? "bg-white text-[#0F1E46] shadow-sm"
                         : "text-indigo-200 hover:bg-white/10 hover:text-white"
                     )}
                   >
-                    <Icon className="h-4 w-4" />
-                    <span>{tab.label}</span>
+                    <Icon className="h-4 w-4 shrink-0" />
+                    <span className="whitespace-nowrap">{tab.label}</span>
                   </button>
                 );
               })}
             </div>
           </nav>
 
-          <span className="hidden items-center gap-1.5 text-[11px] text-emerald-300 md:inline-flex">
-            <ShieldCheck className="h-3.5 w-3.5" />
+          <span className="hidden items-center gap-1.5 text-[11px] text-emerald-300 xl:inline-flex">
+            <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
             Strictly Term Life &amp; Permanent Total Disability (PTD) Protection (₹2 → ₹3L • ₹4 → ₹6L Night/Rain Boost)
           </span>
         </div>

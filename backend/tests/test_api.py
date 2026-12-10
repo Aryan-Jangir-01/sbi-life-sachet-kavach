@@ -817,3 +817,362 @@ def test_normalize_mongodb_uri_escapes_special_chars() -> None:
     already_clean = "mongodb+srv://sachet_user:SimplePass123@cluster0.example.mongodb.net/?retryWrites=true"
     assert normalize_mongodb_uri(already_clean) == already_clean
     assert normalize_mongodb_uri("your_mongodb_atlas_uri_here") == ""
+
+
+def test_actuarial_metrics_and_stress_test(tmp_path: Path) -> None:
+    with _make_test_client(tmp_path) as client:
+        metrics_res = client.get("/api/actuarial/metrics")
+        assert metrics_res.status_code == 200
+        mbody = metrics_res.json()
+
+        live = mbody["live_metrics"]
+        assert live["active_policies"] == 1
+        assert live["settled_policies"] == 0
+        assert live["total_riders"] == 1
+        assert live["daily_micro_premium_pool"] > 0
+        assert live["annualized_run_rate"] == round(live["daily_micro_premium_pool"] * 365.0, 2)
+        assert live["active_cover_exposure"] == 300000
+        assert live["expected_monthly_mortality_ptd_reserve"] > 0
+        assert live["reinsurance_stop_loss_cover"] > 0
+        assert live["sustainability_status"] in {"SURPLUS", "BALANCED", "MONITOR"}
+        assert live["storage_mode"] == "sqlite-local"
+
+        default_stress = mbody["default_stress_test"]
+        assert default_stress["inputs"]["active_riders"] == 25000
+        assert default_stress["inputs"]["avg_daily_rides"] == 14
+        assert default_stress["inputs"]["high_risk_share"] == 0.35
+        assert default_stress["inputs"]["claim_incidence_bps"] == 12.0
+        assert default_stress["monthly_premium_pool"] > 0
+
+        surplus_res = client.post(
+            "/api/actuarial/stress-test",
+            json={
+                "active_riders": 25000,
+                "avg_daily_rides": 14,
+                "high_risk_share": 0.25,
+                "claim_incidence_bps": 5.0,
+            },
+        )
+        assert surplus_res.status_code == 200
+        sdata = surplus_res.json()
+        assert sdata["sustainability_status"] == "SURPLUS"
+        assert sdata["solvency_ratio"] >= 1.50
+
+        monsoon_res = client.post(
+            "/api/actuarial/stress-test",
+            json={
+                "active_riders": 50000,
+                "avg_daily_rides": 6,
+                "high_risk_share": 0.80,
+                "claim_incidence_bps": 35.0,
+            },
+        )
+        assert monsoon_res.status_code == 200
+        mdata = monsoon_res.json()
+        assert mdata["reinsurance_buffer"] > 0
+        assert mdata["expected_monthly_claim_outflow"] > 0
+        assert mdata["sustainability_status"] in {"BALANCED", "MONITOR"}
+
+        bad_stress = client.post(
+            "/api/actuarial/stress-test",
+            json={"active_riders": 0, "high_risk_share": 1.5},
+        )
+        assert bad_stress.status_code == 422
+
+
+def test_coi_pdf_generation_and_hmac_qr_verification(tmp_path: Path) -> None:
+    from backend.app.services.certificate_gen import sign_coi_token
+
+    with _make_test_client(tmp_path) as client:
+        pdf_res = client.get("/api/riders/RIDER-101/coi.pdf")
+        assert pdf_res.status_code == 200
+        assert pdf_res.headers["content-type"] == "application/pdf"
+        assert "SBI_Sachet_Kavach_COI_RIDER-101.pdf" in pdf_res.headers.get("content-disposition", "")
+        assert pdf_res.content.startswith(b"%PDF")
+
+        missing_pdf = client.get("/api/riders/RIDER-MISSING/coi.pdf")
+        assert missing_pdf.status_code == 404
+
+        bad_pdf_id = client.get("/api/riders/bad!id/coi.pdf")
+        assert bad_pdf_id.status_code == 400
+
+        valid_sig = sign_coi_token("RIDER-101", 300000, "ACTIVE")
+        ok_verify = client.get(f"/api/coi/verify?rider_id=RIDER-101&sig={valid_sig}")
+        assert ok_verify.status_code == 200
+        vdata = ok_verify.json()
+        assert vdata["valid"] is True
+        assert vdata["rider_id"] == "RIDER-101"
+        assert vdata["active_cover"] == 300000
+        assert vdata["policy_status"] == "ACTIVE"
+
+        tampered = client.get("/api/coi/verify?rider_id=RIDER-101&sig=TAMPERED00000000")
+        assert tampered.status_code == 200
+        assert tampered.json()["valid"] is False
+
+        missing_verify = client.get(f"/api/coi/verify?rider_id=RIDER-MISSING&sig={valid_sig}")
+        assert missing_verify.status_code == 200
+        assert missing_verify.json()["valid"] is False
+        assert missing_verify.json()["policy_status"] == "NOT_FOUND"
+
+        # Cover upgrade invalidates old 300k cover seal and validates new 600k cover seal
+        ride = client.post(
+            "/api/complete-ride",
+            json={"rider_id": "RIDER-101", "ride_earning": 85, "is_rain_or_night": True},
+        )
+        assert ride.status_code == 200
+        stale_verify = client.get(f"/api/coi/verify?rider_id=RIDER-101&sig={valid_sig}")
+        assert stale_verify.status_code == 200
+        assert stale_verify.json()["valid"] is False
+
+        upgraded_sig = sign_coi_token("RIDER-101", 600000, "ACTIVE")
+        new_verify = client.get(f"/api/coi/verify?rider_id=RIDER-101&sig={upgraded_sig}")
+        assert new_verify.status_code == 200
+        assert new_verify.json()["valid"] is True
+        assert new_verify.json()["active_cover"] == 600000
+
+
+def test_whatsapp_bot_simulator_all_actions_and_languages(tmp_path: Path) -> None:
+    with _make_test_client(tmp_path) as client:
+        # 1. status in Hindi
+        st = client.post(
+            "/api/whatsapp/simulate",
+            json={"rider_id": "RIDER-101", "action": "status", "language": "hi-IN"},
+        )
+        assert st.status_code == 200
+        sbody = st.json()
+        assert sbody["rider_id"] == "RIDER-101"
+        assert len(sbody["bot_messages"]) >= 1
+        assert "RIDER-101" in sbody["bot_messages"][0]
+        assert sbody["nominee_sos_card"] is None
+        assert sbody["transaction"] is None
+
+        # 2. start_shift (high-risk Rain/Night 2X) in Hinglish updates rider & ledger
+        sh = client.post(
+            "/api/whatsapp/simulate",
+            json={
+                "rider_id": "RIDER-101",
+                "action": "start_shift",
+                "language": "hinglish",
+                "is_rain_or_night": True,
+                "ride_earning": 75.0,
+            },
+        )
+        assert sh.status_code == 200
+        shbody = sh.json()
+        assert shbody["transaction"] is not None
+        assert shbody["transaction"]["premium_deducted"] == 4.0
+        assert shbody["transaction"]["cover_granted"] == 600000
+        assert shbody["rider"]["active_cover"] == 600000
+        assert shbody["rider"]["rides_completed"] == 7
+        assert shbody["rider"]["total_premium_paid"] == 22.0
+
+        # 3. nominee_card in Marathi emits verifiable Section-39 QR seal
+        nc = client.post(
+            "/api/whatsapp/simulate",
+            json={"rider_id": "RIDER-101", "action": "nominee_card", "language": "mr-IN"},
+        )
+        assert nc.status_code == 200
+        ncbody = nc.json()
+        card = ncbody["nominee_sos_card"]
+        assert card is not None
+        assert ncbody["nominee_card"] == card
+        assert card["policy_id"] == "RIDER-101"
+        assert card["nominee_name"] == "Sunita Devi"
+        assert card["active_cover"] == 600000
+        qr_check = client.get(
+            f"/api/coi/verify?rider_id=RIDER-101&sig={card['verification_sig']}"
+        )
+        assert qr_check.status_code == 200
+        assert qr_check.json()["valid"] is True
+
+        # 4. claim_help in Tamil
+        ch = client.post(
+            "/api/whatsapp/simulate",
+            json={"rider_id": "RIDER-101", "action": "claim_help", "language": "ta-IN"},
+        )
+        assert ch.status_code == 200
+        chbody = ch.json()
+        assert chbody["claim_setu_cta"] is True
+        assert "100%" in chbody["bot_messages"][0]
+        assert "PTD" in chbody["bot_messages"][0]
+
+        # 5. Free-text message routing in English triggers start_shift
+        ft = client.post(
+            "/api/whatsapp/simulate",
+            json={
+                "rider_id": "RIDER-101",
+                "action": "status",
+                "language": "en-IN",
+                "is_rain_or_night": False,
+                "message": "Start my morning delivery shift now",
+            },
+        )
+        assert ft.status_code == 200
+        ftbody = ft.json()
+        assert ftbody["transaction"] is not None
+        assert ftbody["rider"]["rides_completed"] == 8
+        assert ftbody["rider"]["active_cover"] == 300000
+
+        # 6. Settle policy and confirm start_shift handles CLAIM_SETTLED gracefully (200, no txn)
+        settle = client.post(
+            "/api/verify-claim",
+            data={"rider_id": "RIDER-101", "claim_type": "DEATH"},
+        )
+        assert settle.status_code == 200
+        assert settle.json()["policy_status"] == "CLAIM_SETTLED"
+
+        settled_shift = client.post(
+            "/api/whatsapp/simulate",
+            json={"rider_id": "RIDER-101", "action": "start_shift", "language": "en-IN"},
+        )
+        assert settled_shift.status_code == 200
+        ssbody = settled_shift.json()
+        assert ssbody["transaction"] is None
+        assert ssbody["rider"]["policy_status"] == "CLAIM_SETTLED"
+        assert "CLAIM_SETTLED" in ssbody["bot_messages"][0]
+
+        missing_wa = client.post(
+            "/api/whatsapp/simulate",
+            json={"rider_id": "RIDER-MISSING", "action": "status"},
+        )
+        assert missing_wa.status_code == 404
+
+
+def test_parse_claim_voice_and_dual_doc_forensic_verify_claim(tmp_path: Path) -> None:
+    with _make_test_client(tmp_path) as client:
+        # 1. Voice claim parser: DEATH vs 100% PTD
+        death_voice = client.post(
+            "/api/parse-claim-voice",
+            json={
+                "transcript": "Mere pati Ramesh Kumar ka 2026-12-09 ko dehaant ho gaya, death claim darj karna hai.",
+                "language": "hinglish",
+            },
+        )
+        assert death_voice.status_code == 200
+        dv = death_voice.json()
+        assert dv["claim_type"] == "DEATH"
+        assert dv["incident_date"] == "2026-12-09"
+        assert dv["spoken_name"] == "Ramesh Kumar"
+        assert dv["summary"]
+
+        ptd_voice = client.post(
+            "/api/parse-claim-voice",
+            json={
+                "transcript": "Ramesh Kumar ko kal 100% permanent total disability paralysis ho gaya hai, PTD claim submit karna hai.",
+                "language": "hi-IN",
+            },
+        )
+        assert ptd_voice.status_code == 200
+        pv = ptd_voice.json()
+        assert pv["claim_type"] == "PTD"
+        assert pv["incident_date"] is not None
+        assert pv["spoken_name"] == "Ramesh Kumar"
+
+        # 2. Sample nominee KYC PNG + metadata
+        kyc_r101 = client.get("/api/sample-kyc?rider_id=RIDER-101")
+        assert kyc_r101.status_code == 200
+        assert kyc_r101.headers["content-type"] == "image/png"
+        with Image.open(io.BytesIO(kyc_r101.content)) as img:
+            assert img.info.get("sachet_doc_type") == "NOMINEE_KYC"
+            assert img.info.get("sachet_rider_id") == "RIDER-101"
+            assert img.info.get("sachet_nominee_name") == "Sunita Devi"
+
+        missing_kyc = client.get("/api/sample-kyc?rider_id=RIDER-MISSING")
+        assert missing_kyc.status_code == 404
+
+        # 3. Onboard second rider + complete 1 shift for dual-doc & VPA forensic tests
+        onboard2 = client.post(
+            "/api/onboard-voice",
+            json={"transcript": "My name is Anita Sharma, age 30, nominee mother Lakshmi Devi"},
+        )
+        assert onboard2.status_code == 200
+        rider2_id = onboard2.json()["rider"]["id"]
+        ride2 = client.post(
+            "/api/complete-ride",
+            json={"rider_id": rider2_id, "ride_earning": 80, "is_rain_or_night": False},
+        )
+        assert ride2.status_code == 200
+
+        death_cert_r2 = client.get(f"/api/sample-certificate?rider_id={rider2_id}&claim_type=DEATH")
+        assert death_cert_r2.status_code == 200
+        kyc_r2 = client.get(f"/api/sample-kyc?rider_id={rider2_id}")
+        assert kyc_r2.status_code == 200
+
+        # Non-image kyc_document rejected with 400
+        bad_kyc = client.post(
+            "/api/verify-claim",
+            data={"rider_id": rider2_id, "claim_type": "DEATH"},
+            files={
+                "document": (f"sample_death_{rider2_id}.png", death_cert_r2.content, "image/png"),
+                "kyc_document": ("bad_kyc.txt", b"not-an-image", "text/plain"),
+            },
+        )
+        assert bad_kyc.status_code == 400
+
+        # Dual-doc mismatch: RIDER-101 KYC uploaded for Anita Sharma's claim -> flagged!
+        kyc_mismatch = client.post(
+            "/api/verify-claim",
+            data={"rider_id": rider2_id, "claim_type": "DEATH"},
+            files={
+                "document": (f"sample_death_{rider2_id}.png", death_cert_r2.content, "image/png"),
+                "kyc_document": ("wrong_kyc.png", kyc_r101.content, "image/png"),
+            },
+        )
+        assert kyc_mismatch.status_code == 200
+        km = kyc_mismatch.json()
+        assert km["claim"]["status"] == "FLAGGED FOR MANUAL REVIEW"
+        assert km["claim"]["payout_amount"] == 0
+        assert km["upi_receipt"] is None
+        assert km["policy_status"] == "ACTIVE"
+        assert km["forensic_report"]["kyc_cross_checked"] is True
+        assert km["forensic_report"]["identity_match_score"] < 50
+        assert len(km["forensic_report"]["tamper_flags"]) >= 1
+
+        # Fraudulent UPI VPA rejected cleanly even when primary cert + KYC match
+        fraud_vpa = client.post(
+            "/api/verify-claim",
+            data={
+                "rider_id": rider2_id,
+                "claim_type": "DEATH",
+                "upi_vpa": "fraud@upi",
+            },
+            files={
+                "document": (f"sample_death_{rider2_id}.png", death_cert_r2.content, "image/png"),
+                "kyc_document": ("kyc_r2.png", kyc_r2.content, "image/png"),
+            },
+        )
+        assert fraud_vpa.status_code == 200
+        fv = fraud_vpa.json()
+        assert fv["claim"]["status"] == "FLAGGED FOR MANUAL REVIEW"
+        assert fv["claim"]["payout_amount"] == 0
+        assert fv["upi_receipt"] is None
+        assert fv["policy_status"] == "ACTIVE"
+        assert fv["forensic_report"]["penny_drop_verified"] is False
+        assert fv["forensic_report"]["upi_vpa"] == "fraud@upi"
+        assert "fraud@upi" in fv["continuity_audit"]["reason"].lower()
+
+        # Valid primary cert + matching Nominee KYC + valid VPA + voice transcript -> APPROVED!
+        valid_claim = client.post(
+            "/api/verify-claim",
+            data={
+                "rider_id": rider2_id,
+                "claim_type": "DEATH",
+                "upi_vpa": "lakshmi.devi@okaxis",
+                "claim_voice_transcript": "Anita Sharma ki kal mrityu ho gayi hai.",
+            },
+            files={
+                "document": (f"sample_death_{rider2_id}.png", death_cert_r2.content, "image/png"),
+                "kyc_document": ("kyc_r2.png", kyc_r2.content, "image/png"),
+            },
+        )
+        assert valid_claim.status_code == 200
+        vc = valid_claim.json()
+        assert vc["claim"]["status"] == "APPROVED FOR INSTANT PAYOUT"
+        assert vc["claim"]["payout_amount"] == 300000
+        assert vc["claim"]["beneficiary_name"] == "Lakshmi Devi"
+        assert vc["policy_status"] == "CLAIM_SETTLED"
+        assert vc["upi_receipt"]["upi_vpa"] == "lakshmi.devi@okaxis"
+        assert vc["forensic_report"]["kyc_cross_checked"] is True
+        assert vc["forensic_report"]["identity_match_score"] >= 90
+        assert vc["forensic_report"]["penny_drop_verified"] is True
+        assert vc["forensic_report"]["tamper_flags"] == []
