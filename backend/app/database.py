@@ -1,4 +1,4 @@
-"""Database layer for SBI Life Sachet Kavach (Supabase client + automatic SQLite fallback)."""
+"""Database layer for SBI Life Sachet Kavach (MongoDB Atlas + Supabase + SQLite fallback)."""
 
 from __future__ import annotations
 
@@ -7,10 +7,10 @@ import os
 import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
+from pymongo import ASCENDING, DESCENDING, MongoClient, ReturnDocument
 from supabase import Client, create_client
 
 from .config import Settings, get_settings
@@ -24,7 +24,7 @@ SUPABASE_URL = _settings.supabase_url or os.getenv("SUPABASE_URL", "")
 SUPABASE_KEY = _settings.supabase_key or os.getenv("SUPABASE_KEY", "")
 
 supabase: Client | None = None
-if _settings.supabase_enabled:
+if not _settings.mongodb_enabled and _settings.supabase_enabled:
     try:
         supabase = create_client(_settings.supabase_url, _settings.supabase_key)
     except Exception:
@@ -39,12 +39,26 @@ def validate_identifier(value: str, label: str = "id") -> str:
 
 
 class SachetKavachDB:
-    """Repository backed by Supabase when configured, or local SQLite matching schema.sql."""
+    """Repository supporting MongoDB Atlas (MONGODB_URI), Supabase, or local SQLite."""
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(self, settings: Settings | None = None, mongo_db: Any = None) -> None:
         self.settings = settings or get_settings()
+        self.mongo_client: MongoClient | None = None
+        self.mongo_db: Any = mongo_db
         self.client: Client | None = None
-        if self.settings.supabase_enabled:
+
+        if self.mongo_db is None and self.settings.mongodb_enabled:
+            try:
+                self.mongo_client = MongoClient(
+                    self.settings.mongodb_uri,
+                    serverSelectionTimeoutMS=5000,
+                )
+                self.mongo_db = self.mongo_client[self.settings.mongodb_db_name]
+            except Exception:
+                self.mongo_client = None
+                self.mongo_db = None
+
+        if self.mongo_db is None and self.settings.supabase_enabled:
             if (
                 supabase is not None
                 and self.settings.supabase_url == _settings.supabase_url
@@ -59,7 +73,38 @@ class SachetKavachDB:
 
     @property
     def storage_mode(self) -> str:
-        return "supabase" if self.client is not None else "sqlite-local"
+        if self.mongo_db is not None:
+            return "mongodb"
+        if self.client is not None:
+            return "supabase"
+        return "sqlite-local"
+
+    @staticmethod
+    def _seed_records() -> tuple[dict[str, Any], dict[str, Any]]:
+        now = datetime.now(timezone.utc)
+        rider = {
+            "id": "RIDER-101",
+            "name": "Ramesh Kumar",
+            "age": 27,
+            "nominee_name": "Sunita Devi",
+            "nominee_relation": "Wife",
+            "total_earnings": 450.0,
+            "total_premium_paid": 18.0,
+            "active_cover": 300000,
+            "policy_status": "ACTIVE",
+            "rides_completed": 6,
+            "created_at": (now - timedelta(days=5)).isoformat(),
+        }
+        txn = {
+            "id": "TXN-1001",
+            "rider_id": "RIDER-101",
+            "ride_earning": 75.0,
+            "premium_deducted": 3.0,
+            "risk_level": "NORMAL SHIFT",
+            "cover_granted": 300000,
+            "created_at": (now - timedelta(hours=3)).isoformat(),
+        }
+        return rider, txn
 
     def _connect_sqlite(self) -> sqlite3.Connection:
         self.settings.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
@@ -67,6 +112,25 @@ class SachetKavachDB:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
         return conn
+
+    def _init_mongo_sync(self) -> None:
+        if self.mongo_client is not None:
+            self.mongo_client.admin.command("ping")
+
+        riders_col = self.mongo_db["riders"]
+        txns_col = self.mongo_db["micro_transactions"]
+        claims_col = self.mongo_db["claims"]
+
+        riders_col.create_index([("id", ASCENDING)], unique=True)
+        txns_col.create_index([("id", ASCENDING)], unique=True)
+        txns_col.create_index([("rider_id", ASCENDING), ("created_at", DESCENDING)])
+        claims_col.create_index([("id", ASCENDING)], unique=True)
+        claims_col.create_index([("rider_id", ASCENDING), ("created_at", DESCENDING)])
+
+        if riders_col.count_documents({}) == 0:
+            seed_rider, seed_txn = self._seed_records()
+            riders_col.insert_one(dict(seed_rider))
+            txns_col.insert_one(dict(seed_txn))
 
     def _init_sqlite_sync(self) -> None:
         with self._connect_sqlite() as conn:
@@ -110,7 +174,7 @@ class SachetKavachDB:
             )
             count = conn.execute("SELECT COUNT(*) FROM riders").fetchone()[0]
             if count == 0:
-                now = datetime.now(timezone.utc)
+                seed_rider, seed_txn = self._seed_records()
                 conn.execute(
                     """
                     INSERT INTO riders (
@@ -120,17 +184,17 @@ class SachetKavachDB:
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        "RIDER-101",
-                        "Ramesh Kumar",
-                        27,
-                        "Sunita Devi",
-                        "Wife",
-                        450.0,
-                        18.0,
-                        300000,
-                        "ACTIVE",
-                        6,
-                        (now - timedelta(days=5)).isoformat(),
+                        seed_rider["id"],
+                        seed_rider["name"],
+                        seed_rider["age"],
+                        seed_rider["nominee_name"],
+                        seed_rider["nominee_relation"],
+                        seed_rider["total_earnings"],
+                        seed_rider["total_premium_paid"],
+                        seed_rider["active_cover"],
+                        seed_rider["policy_status"],
+                        seed_rider["rides_completed"],
+                        seed_rider["created_at"],
                     ),
                 )
                 conn.execute(
@@ -141,19 +205,21 @@ class SachetKavachDB:
                     ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        "TXN-1001",
-                        "RIDER-101",
-                        75.0,
-                        3.0,
-                        "NORMAL SHIFT",
-                        300000,
-                        (now - timedelta(hours=3)).isoformat(),
+                        seed_txn["id"],
+                        seed_txn["rider_id"],
+                        seed_txn["ride_earning"],
+                        seed_txn["premium_deducted"],
+                        seed_txn["risk_level"],
+                        seed_txn["cover_granted"],
+                        seed_txn["created_at"],
                     ),
                 )
             conn.commit()
 
     async def init_db(self) -> None:
-        if self.client is None:
+        if self.mongo_db is not None:
+            await asyncio.to_thread(self._init_mongo_sync)
+        elif self.client is None:
             await asyncio.to_thread(self._init_sqlite_sync)
 
     @staticmethod
@@ -198,17 +264,26 @@ class SachetKavachDB:
         }
 
     async def insert_rider(self, rider: dict[str, Any]) -> dict[str, Any]:
-        if self.client is not None:
-            def _exec():
-                res = self.client.table("riders").insert(rider).execute()
-                return res.data[0] if res.data else rider
+        now_iso = rider.get("created_at") or datetime.now(timezone.utc).isoformat()
+        payload = {**rider, "created_at": now_iso}
 
-            created = await asyncio.to_thread(_exec)
+        if self.mongo_db is not None:
+            def _mongo_exec():
+                doc = self._normalize_rider(payload)
+                self.mongo_db["riders"].insert_one(dict(doc))
+                return doc
+
+            return await asyncio.to_thread(_mongo_exec)
+
+        if self.client is not None:
+            def _supa_exec():
+                res = self.client.table("riders").insert(payload).execute()
+                return res.data[0] if res.data else payload
+
+            created = await asyncio.to_thread(_supa_exec)
             return self._normalize_rider(created)
 
         def _sqlite_exec() -> dict[str, Any]:
-            now_iso = rider.get("created_at") or datetime.now(timezone.utc).isoformat()
-            payload = {**rider, "created_at": now_iso}
             with self._connect_sqlite() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
@@ -240,12 +315,20 @@ class SachetKavachDB:
 
     async def get_rider(self, rider_id: str) -> dict[str, Any] | None:
         safe_id = validate_identifier(rider_id, "rider_id")
+
+        if self.mongo_db is not None:
+            def _mongo_exec():
+                row = self.mongo_db["riders"].find_one({"id": safe_id}, {"_id": 0})
+                return self._normalize_rider(row) if row else None
+
+            return await asyncio.to_thread(_mongo_exec)
+
         if self.client is not None:
-            def _exec():
+            def _supa_exec():
                 res = self.client.table("riders").select("*").eq("id", safe_id).execute()
                 return res.data[0] if res.data else None
 
-            row = await asyncio.to_thread(_exec)
+            row = await asyncio.to_thread(_supa_exec)
             return self._normalize_rider(row) if row else None
 
         def _sqlite_exec():
@@ -267,8 +350,41 @@ class SachetKavachDB:
         safe_id = validate_identifier(rider_id, "rider_id")
         now_iso = datetime.now(timezone.utc).isoformat()
 
+        if self.mongo_db is not None:
+            def _mongo_exec():
+                updated = self.mongo_db["riders"].find_one_and_update(
+                    {"id": safe_id},
+                    {
+                        "$inc": {
+                            "total_earnings": float(ride_earning),
+                            "total_premium_paid": float(deduction),
+                            "rides_completed": 1,
+                        },
+                        "$set": {"active_cover": int(cover_granted)},
+                    },
+                    projection={"_id": 0},
+                    return_document=ReturnDocument.AFTER,
+                )
+                if not updated:
+                    return None
+                txn_doc = self._normalize_txn(
+                    {
+                        "id": txn_id,
+                        "rider_id": safe_id,
+                        "ride_earning": ride_earning,
+                        "premium_deducted": deduction,
+                        "risk_level": risk_level,
+                        "cover_granted": int(cover_granted),
+                        "created_at": now_iso,
+                    }
+                )
+                self.mongo_db["micro_transactions"].insert_one(dict(txn_doc))
+                return self._normalize_rider(updated), txn_doc
+
+            return await asyncio.to_thread(_mongo_exec)
+
         if self.client is not None:
-            def _exec():
+            def _supa_exec():
                 res = self.client.table("riders").select("*").eq("id", safe_id).execute()
                 if not res.data:
                     return None
@@ -295,7 +411,7 @@ class SachetKavachDB:
                     self._normalize_txn(txn_row),
                 )
 
-            return await asyncio.to_thread(_exec)
+            return await asyncio.to_thread(_supa_exec)
 
         def _sqlite_exec():
             with self._connect_sqlite() as conn:
@@ -353,12 +469,21 @@ class SachetKavachDB:
     async def insert_claim(self, claim: dict[str, Any]) -> dict[str, Any]:
         now_iso = claim.get("created_at") or datetime.now(timezone.utc).isoformat()
         payload = {**claim, "created_at": now_iso}
+
+        if self.mongo_db is not None:
+            def _mongo_exec():
+                doc = self._normalize_claim(payload)
+                self.mongo_db["claims"].insert_one(dict(doc))
+                return doc
+
+            return await asyncio.to_thread(_mongo_exec)
+
         if self.client is not None:
-            def _exec():
+            def _supa_exec():
                 res = self.client.table("claims").insert(payload).execute()
                 return res.data[0] if res.data else payload
 
-            created = await asyncio.to_thread(_exec)
+            created = await asyncio.to_thread(_supa_exec)
             return self._normalize_claim(created)
 
         def _sqlite_exec():
@@ -389,8 +514,21 @@ class SachetKavachDB:
 
     async def get_rider_transactions(self, rider_id: str, limit: int = 20) -> list[dict[str, Any]]:
         safe_id = validate_identifier(rider_id, "rider_id")
+
+        if self.mongo_db is not None:
+            def _mongo_exec():
+                cursor = (
+                    self.mongo_db["micro_transactions"]
+                    .find({"rider_id": safe_id}, {"_id": 0})
+                    .sort("created_at", DESCENDING)
+                    .limit(limit)
+                )
+                return [self._normalize_txn(row) for row in cursor]
+
+            return await asyncio.to_thread(_mongo_exec)
+
         if self.client is not None:
-            def _exec():
+            def _supa_exec():
                 res = (
                     self.client.table("micro_transactions")
                     .select("*")
@@ -401,7 +539,7 @@ class SachetKavachDB:
                 )
                 return [self._normalize_txn(r) for r in (res.data or [])]
 
-            return await asyncio.to_thread(_exec)
+            return await asyncio.to_thread(_supa_exec)
 
         def _sqlite_exec():
             with self._connect_sqlite() as conn:
@@ -414,8 +552,34 @@ class SachetKavachDB:
         return await asyncio.to_thread(_sqlite_exec)
 
     async def get_dashboard_data(self) -> dict[str, Any]:
+        if self.mongo_db is not None:
+            def _mongo_exec():
+                riders = list(
+                    self.mongo_db["riders"]
+                    .find({}, {"_id": 0})
+                    .sort("created_at", DESCENDING)
+                )
+                txns = list(
+                    self.mongo_db["micro_transactions"]
+                    .find({}, {"_id": 0})
+                    .sort("created_at", DESCENDING)
+                    .limit(20)
+                )
+                claims = list(
+                    self.mongo_db["claims"]
+                    .find({}, {"_id": 0})
+                    .sort("created_at", DESCENDING)
+                )
+                return {
+                    "riders": [self._normalize_rider(r) for r in riders],
+                    "transactions": [self._normalize_txn(t) for t in txns],
+                    "claims": [self._normalize_claim(c) for c in claims],
+                }
+
+            return await asyncio.to_thread(_mongo_exec)
+
         if self.client is not None:
-            def _exec():
+            def _supa_exec():
                 riders = (
                     self.client.table("riders")
                     .select("*")
@@ -447,7 +611,7 @@ class SachetKavachDB:
                     "claims": [self._normalize_claim(c) for c in claims],
                 }
 
-            return await asyncio.to_thread(_exec)
+            return await asyncio.to_thread(_supa_exec)
 
         def _sqlite_exec():
             with self._connect_sqlite() as conn:

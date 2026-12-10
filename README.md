@@ -87,13 +87,16 @@ npm run dev
 
 ---
 
-## Optional Production Keys (`Gemini 2.5 Flash` & `Supabase`)
+## Optional Production Keys (`MongoDB Atlas`, `Gemini 2.5 Flash`, & `Supabase`)
 
-1. **Supabase PostgreSQL**:
-   - Paste and run `supabase/schema.sql`, then `supabase/seed.sql` in your Supabase SQL Editor.
-   - Set `SUPABASE_URL` and `SUPABASE_KEY` in `backend/.env`.
+1. **MongoDB Atlas (Preferred Cloud DB)**:
+   - Create a free M0 cluster at https://cloud.mongodb.com/
+   - Set `MONGODB_URI` (e.g. `mongodb+srv://<user>:<password>@cluster0.xxxxx.mongodb.net/?retryWrites=true&w=majority`) and `MONGODB_DB_NAME=sbi_sachet_kavach` in `backend/.env` (collections & seed rider `RIDER-101` auto-initialize on startup).
 2. **Google Gemini 2.5 Flash**:
+   - Create an API key at https://aistudio.google.com/app/apikey
    - Set `GEMINI_API_KEY` in `backend/.env` to enable live Gemini 2.5 Flash structured JSON voice extraction and Multimodal Vision claim verification.
+3. **Supabase PostgreSQL (Alternative Cloud DB)**:
+   - Paste and run `supabase/schema.sql`, then `supabase/seed.sql` in your Supabase SQL Editor, and set `SUPABASE_URL` / `SUPABASE_KEY` in `backend/.env` (used if `MONGODB_URI` is left blank).
 
 ---
 

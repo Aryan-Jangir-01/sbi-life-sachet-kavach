@@ -21,6 +21,7 @@ load_dotenv(BACKEND_DIR / ".env", override=True)
 _PLACEHOLDERS = {
     "",
     "your_gemini_api_key_here",
+    "your_mongodb_atlas_uri_here",
     "your_supabase_project_url_here",
     "your_supabase_service_role_or_anon_key_here",
 }
@@ -34,12 +35,18 @@ def _clean_secret(value: str | None) -> str:
 @dataclass(frozen=True)
 class Settings:
     gemini_api_key: str
+    mongodb_uri: str
+    mongodb_db_name: str
     supabase_url: str
     supabase_key: str
     sqlite_path: Path
     uploads_dir: Path
     cors_origins: list[str]
     frontend_dist_dir: Path = FRONTEND_DIST_DIR
+
+    @property
+    def mongodb_enabled(self) -> bool:
+        return bool(self.mongodb_uri.startswith(("mongodb://", "mongodb+srv://")))
 
     @property
     def supabase_enabled(self) -> bool:
@@ -89,9 +96,12 @@ def get_settings(
     supabase_key = _clean_secret(
         os.getenv("SUPABASE_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
     )
+    mongodb_db_name = (os.getenv("MONGODB_DB_NAME") or "sbi_sachet_kavach").strip() or "sbi_sachet_kavach"
 
     return Settings(
         gemini_api_key=_clean_secret(os.getenv("GEMINI_API_KEY")),
+        mongodb_uri=_clean_secret(os.getenv("MONGODB_URI")),
+        mongodb_db_name=mongodb_db_name,
         supabase_url=_clean_secret(os.getenv("SUPABASE_URL")),
         supabase_key=supabase_key,
         sqlite_path=resolved_db,

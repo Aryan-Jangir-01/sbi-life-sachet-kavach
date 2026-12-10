@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from backend.app.config import FRONTEND_DIST_DIR, Settings
+from backend.app.database import SachetKavachDB
 from backend.app.main import create_app
 from backend.app.services.risk_engine import ShiftRiskEngine, calculate_dynamic_cover
 
@@ -19,6 +20,8 @@ def _make_test_client(
 ) -> TestClient:
     settings = Settings(
         gemini_api_key="",
+        mongodb_uri="",
+        mongodb_db_name="sbi_sachet_kavach",
         supabase_url="",
         supabase_key="",
         sqlite_path=tmp_path / "test_sachet.db",
@@ -312,3 +315,154 @@ def test_unified_frontend_spa_serving_and_guards(tmp_path: Path) -> None:
             assert real_root.status_code == 200
             assert "text/html" in real_root.headers["content-type"]
             assert "<div id=\"root\"></div>" in real_root.text or "Sachet Kavach" in real_root.text
+
+
+def test_mongodb_repository_adapter_crud_and_atomic_ride(tmp_path: Path) -> None:
+    import asyncio
+    from pymongo import DESCENDING
+
+    class FakeCursor:
+        def __init__(self, docs: list[dict]) -> None:
+            self._docs = [dict(d) for d in docs]
+
+        def sort(self, key: str, direction: int) -> "FakeCursor":
+            self._docs.sort(
+                key=lambda item: item.get(key, ""),
+                reverse=(direction == DESCENDING),
+            )
+            return self
+
+        def limit(self, n: int) -> "FakeCursor":
+            self._docs = self._docs[:n]
+            return self
+
+        def __iter__(self):
+            return iter(self._docs)
+
+    class FakeCollection:
+        def __init__(self) -> None:
+            self.docs: list[dict] = []
+            self.indexes: list = []
+
+        def create_index(self, keys, unique: bool = False) -> None:
+            self.indexes.append((keys, unique))
+
+        def count_documents(self, query: dict) -> int:
+            return len(self.docs)
+
+        def insert_one(self, doc: dict) -> None:
+            stored = dict(doc)
+            stored["_id"] = f"oid-{len(self.docs) + 1}"
+            self.docs.append(stored)
+
+        def _strip(self, doc: dict, projection: dict | None) -> dict:
+            out = dict(doc)
+            if projection and projection.get("_id") == 0:
+                out.pop("_id", None)
+            return out
+
+        def find_one(self, query: dict, projection: dict | None = None) -> dict | None:
+            for doc in self.docs:
+                if all(doc.get(k) == v for k, v in query.items()):
+                    return self._strip(doc, projection)
+            return None
+
+        def find(self, query: dict, projection: dict | None = None) -> FakeCursor:
+            matched = [
+                self._strip(d, projection)
+                for d in self.docs
+                if all(d.get(k) == v for k, v in query.items())
+            ]
+            return FakeCursor(matched)
+
+        def find_one_and_update(
+            self,
+            query: dict,
+            update: dict,
+            projection: dict | None = None,
+            return_document: object = None,
+        ) -> dict | None:
+            for doc in self.docs:
+                if all(doc.get(k) == v for k, v in query.items()):
+                    for k, delta in (update.get("$inc") or {}).items():
+                        doc[k] = doc.get(k, 0) + delta
+                    for k, val in (update.get("$set") or {}).items():
+                        doc[k] = val
+                    return self._strip(doc, projection)
+            return None
+
+    fake_mongo = {
+        "riders": FakeCollection(),
+        "micro_transactions": FakeCollection(),
+        "claims": FakeCollection(),
+    }
+    settings = Settings(
+        gemini_api_key="",
+        mongodb_uri="",
+        mongodb_db_name="sbi_sachet_kavach",
+        supabase_url="",
+        supabase_key="",
+        sqlite_path=tmp_path / "unused.db",
+        uploads_dir=tmp_path / "uploads",
+        cors_origins=["*"],
+    )
+    db = SachetKavachDB(settings=settings, mongo_db=fake_mongo)
+    assert db.storage_mode == "mongodb"
+
+    async def _run() -> None:
+        await db.init_db()
+        seed = await db.get_rider("RIDER-101")
+        assert seed is not None and seed["name"] == "Ramesh Kumar"
+
+        created = await db.insert_rider(
+            {
+                "id": "RIDER-901",
+                "name": "Aarav Patel",
+                "age": 24,
+                "nominee_name": "Kiran Patel",
+                "nominee_relation": "Mother",
+                "total_earnings": 0.0,
+                "total_premium_paid": 0.0,
+                "active_cover": 200000,
+                "policy_status": "ACTIVE",
+                "rides_completed": 0,
+            }
+        )
+        assert created["id"] == "RIDER-901"
+
+        ride_res = await db.complete_ride_atomic(
+            rider_id="RIDER-901",
+            ride_earning=85.0,
+            deduction=4.0,
+            risk_level="HIGH RISK (Night/Rain 2X Boost)",
+            cover_granted=600000,
+            txn_id="TXN-901",
+        )
+        assert ride_res is not None
+        updated_rider, txn = ride_res
+        assert updated_rider["active_cover"] == 600000
+        assert updated_rider["total_premium_paid"] == 4.0
+        assert updated_rider["rides_completed"] == 1
+        assert txn["id"] == "TXN-901"
+
+        claim = await db.insert_claim(
+            {
+                "id": "CLM-901",
+                "rider_id": "RIDER-901",
+                "rider_name": "Aarav Patel",
+                "nominee_name": "Kiran Patel",
+                "payout_amount": 600000,
+                "ai_verification": "Verified in MongoDB test.",
+                "status": "APPROVED FOR INSTANT PAYOUT",
+            }
+        )
+        assert claim["id"] == "CLM-901"
+
+        txns = await db.get_rider_transactions("RIDER-901")
+        assert len(txns) == 1 and txns[0]["id"] == "TXN-901"
+
+        dash = await db.get_dashboard_data()
+        assert len(dash["riders"]) == 2
+        assert len(dash["claims"]) == 1
+
+    asyncio.run(_run())

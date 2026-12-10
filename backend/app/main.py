@@ -123,7 +123,8 @@ def create_app(
         return {
             "status": "ok",
             "service": "SBI Life Sachet Kavach",
-            "supabase_connected": db.client is not None,
+            "mongodb_connected": db.storage_mode == "mongodb",
+            "supabase_connected": db.storage_mode == "supabase",
             "storage_mode": db.storage_mode,
             "gemini_connected": resolved_settings.gemini_enabled,
             "ai_mode": "gemini-2.5-flash" if resolved_settings.gemini_enabled else "local-fallback",

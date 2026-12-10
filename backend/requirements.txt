@@ -1,13 +1,15 @@
 fastapi>=0.115.0
 uvicorn>=0.30.6
 google-genai>=0.3.0
+pymongo>=4.9.0
+dnspython>=2.7.0
 supabase>=2.9.0
 python-dotenv>=1.0.1
 pydantic>=2.9.2
 python-multipart>=0.0.12
+scikit-learn>=1.5.0
+numpy>=1.26.0
 httpx>=0.28.0
 pillow>=11.0.0
 qrcode>=8.0
-scikit-learn>=1.5.0
-numpy>=1.26.0
 pytest>=8.0.0
