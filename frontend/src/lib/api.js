@@ -119,9 +119,23 @@ export async function getWeatherPreview({ lat, lon, isRainOrNight, city }) {
   return requestJson(`/weather-preview?${params.toString()}`);
 }
 
-export async function fetchSampleCertificateBlob(riderId) {
-  if (useStaticSandbox()) return staticSampleCertificateBlob(riderId);
-  const params = new URLSearchParams({ rider_id: riderId });
+export async function fetchSampleCertificateBlob(
+  riderId,
+  claimType = "DEATH",
+  incidentDate
+) {
+  const normalizedType =
+    String(claimType || "DEATH").toUpperCase() === "PTD" ? "PTD" : "DEATH";
+  if (useStaticSandbox()) {
+    return staticSampleCertificateBlob(riderId, normalizedType, incidentDate);
+  }
+  const params = new URLSearchParams({
+    rider_id: riderId,
+    claim_type: normalizedType,
+  });
+  if (incidentDate && String(incidentDate).trim()) {
+    params.set("incident_date", String(incidentDate).trim());
+  }
   const url = `${API_BASE_URL}/sample-certificate?${params.toString()}`;
   let response;
   try {
@@ -136,10 +150,28 @@ export async function fetchSampleCertificateBlob(riderId) {
   return response.blob();
 }
 
-export async function verifyClaim({ riderId, document }) {
-  if (useStaticSandbox()) return staticVerifyClaim({ riderId, document });
+export async function verifyClaim({
+  riderId,
+  claimType = "DEATH",
+  incidentDate,
+  document,
+}) {
+  const normalizedType =
+    String(claimType || "DEATH").toUpperCase() === "PTD" ? "PTD" : "DEATH";
+  if (useStaticSandbox()) {
+    return staticVerifyClaim({
+      riderId,
+      claimType: normalizedType,
+      incidentDate,
+      document,
+    });
+  }
   const formData = new FormData();
   formData.append("rider_id", riderId);
+  formData.append("claim_type", normalizedType);
+  if (incidentDate && String(incidentDate).trim()) {
+    formData.append("incident_date", String(incidentDate).trim());
+  }
   if (document) {
     formData.append("document", document);
   }

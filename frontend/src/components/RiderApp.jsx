@@ -150,6 +150,8 @@ export function RiderApp({
   };
 
   const activeCover = Number(selectedRider?.active_cover || 0);
+  const isSettled =
+    String(selectedRider?.policy_status || "").toUpperCase() === "CLAIM_SETTLED";
   const isSurgeCover = activeCover >= COVER_TIERS.highRiskCover;
   const displayedWeatherText =
     weatherPreview?.weather_condition ??
@@ -233,32 +235,45 @@ export function RiderApp({
               <div
                 className={cn(
                   "rounded-2xl p-4 text-white transition-all duration-500",
-                  isSurgeCover
-                    ? "bg-gradient-to-br from-[#059669] via-[#047857] to-[#D97706] animate-surge-pulse"
-                    : "bg-gradient-to-br from-[#059669] to-[#10B981] animate-cover-pulse",
-                  coverFlash && "scale-[1.02] ring-4 ring-emerald-300"
+                  isSettled
+                    ? "bg-gradient-to-br from-slate-700 via-slate-800 to-[#0F1E46]"
+                    : isSurgeCover
+                      ? "bg-gradient-to-br from-[#059669] via-[#047857] to-[#D97706] animate-surge-pulse"
+                      : "bg-gradient-to-br from-[#059669] to-[#10B981] animate-cover-pulse",
+                  coverFlash && !isSettled && "scale-[1.02] ring-4 ring-emerald-300"
                 )}
               >
-                <div className="flex items-start gap-2.5">
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-white/20 backdrop-blur-sm">
-                    {isSurgeCover ? (
-                      <Zap className="h-4 w-4 text-amber-200" />
-                    ) : (
-                      <ShieldCheck className="h-4 w-4 text-white" />
-                    )}
+                <div className="flex items-start justify-between gap-2.5">
+                  <div className="flex items-start gap-2.5">
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-white/20 backdrop-blur-sm">
+                      {isSettled ? (
+                        <CheckCircle2 className="h-4 w-4 text-emerald-300" />
+                      ) : isSurgeCover ? (
+                        <Zap className="h-4 w-4 text-amber-200" />
+                      ) : (
+                        <ShieldCheck className="h-4 w-4 text-white" />
+                      )}
+                    </div>
+                    <div>
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-white/85">
+                        SBI Life Sachet Kavach Term Life &amp; PTD Cover
+                      </p>
+                      <p className="text-sm font-extrabold leading-snug">
+                        {isSettled
+                          ? `Claim Settled: ${formatINR(activeCover)} Paid Out`
+                          : activeCover > 0
+                            ? isSurgeCover
+                              ? `Active Term Life & PTD Cover: ${formatINR(activeCover)} (2X Night/Rain Boost)`
+                              : `Active Term Life & PTD Cover: ${formatINR(activeCover)}`
+                            : "Policy Ready"}
+                      </p>
+                    </div>
                   </div>
-                  <div>
-                    <p className="text-[10px] font-bold uppercase tracking-wider text-white/85">
-                      SBI Life Sachet Kavach Term Cover
-                    </p>
-                    <p className="text-sm font-extrabold leading-snug">
-                      {activeCover > 0
-                        ? isSurgeCover
-                          ? `Active SBI Life Cover: ${formatINR(activeCover)} (2X Night/Rain Boost)`
-                          : `Active SBI Life Cover: ${formatINR(activeCover)}`
-                        : "Policy Ready"}
-                    </p>
-                  </div>
+                  {isSettled && (
+                    <Badge className="shrink-0 border-amber-300/60 bg-amber-500/25 text-[10px] font-bold text-amber-100">
+                      CLAIM SETTLED
+                    </Badge>
+                  )}
                 </div>
 
                 <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/20 pt-2.5 text-[11px] text-white/90">
@@ -272,7 +287,9 @@ export function RiderApp({
                   </span>
                   <span className="rounded-full bg-white/20 px-2 py-0.5 text-[10px] font-semibold">
                     {selectedRider
-                      ? `${selectedRider.rides_completed} Rides • ${selectedRider.policy_status}`
+                      ? `${selectedRider.rides_completed} Rides • ${
+                          isSettled ? "CLAIM SETTLED" : selectedRider.policy_status
+                        }`
                       : "ACTIVE"}
                   </span>
                 </div>
@@ -317,6 +334,7 @@ export function RiderApp({
                   <Switch
                     checked={isRainOrNight}
                     onCheckedChange={setIsRainOrNight}
+                    disabled={isSettled}
                     variant="amber"
                     aria-label="Toggle Heavy Rain or Night Shift"
                   />
@@ -331,9 +349,10 @@ export function RiderApp({
                       <button
                         key={preset}
                         type="button"
+                        disabled={isSettled}
                         onClick={() => setRideEarning(preset)}
                         className={cn(
-                          "rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors",
+                          "rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50",
                           rideEarning === preset
                             ? "border-[#0F1E46] bg-[#0F1E46] text-white"
                             : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
@@ -349,10 +368,15 @@ export function RiderApp({
                   variant={isRainOrNight ? "amber" : "emerald"}
                   size="lg"
                   className="w-full font-bold"
-                  disabled={!selectedRider || completingRide || !backendOnline}
+                  disabled={!selectedRider || completingRide || !backendOnline || isSettled}
                   onClick={handleCompleteRide}
                 >
-                  {completingRide ? (
+                  {isSettled ? (
+                    <>
+                      <CheckCircle2 className="h-4 w-4" />
+                      Policy Settled — Deliveries Closed
+                    </>
+                  ) : completingRide ? (
                     <>
                       <Loader2 className="h-4 w-4 animate-spin" />
                       Deducting Micro-Premium...
@@ -364,6 +388,13 @@ export function RiderApp({
                     </>
                   )}
                 </Button>
+
+                {isSettled && (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50 p-2.5 text-[11px] text-amber-900">
+                    <strong>CLAIM SETTLED:</strong> Term Life &amp; PTD benefit has already been
+                    disbursed for {selectedRider?.name}. New per-ride micro-deductions are disabled.
+                  </div>
+                )}
 
                 {rideFeedback && (
                   <div className="animate-fade-slide-up rounded-xl border border-emerald-200 bg-emerald-50 p-2.5 text-xs text-emerald-900">
@@ -383,7 +414,7 @@ export function RiderApp({
                       </Badge>
                     </div>
                     <p className="mt-1 text-[11px] text-emerald-800">
-                      Term Life Cover updated to{" "}
+                      Term Life &amp; PTD Cover updated to{" "}
                       <strong>{formatINR(rideFeedback.rider.active_cover)}</strong>.
                     </p>
                     {rideFeedback.risk &&
@@ -445,7 +476,7 @@ export function RiderApp({
                 ) : transactions.length === 0 ? (
                   <p className="rounded-xl bg-slate-50 py-3 text-center text-[11px] text-slate-500">
                     No rides recorded yet. Tap &ldquo;Complete Delivery&rdquo; above to
-                    upgrade from ₹2L starter cover to ₹3L / ₹6L Term Life cover.
+                    upgrade from ₹2L starter cover to ₹3L / ₹6L Term Life &amp; PTD cover.
                   </p>
                 ) : (
                   <div className="thin-scrollbar max-h-52 space-y-2 overflow-y-auto pr-1">
@@ -503,7 +534,7 @@ export function RiderApp({
                 </CardTitle>
                 <CardDescription>
                   OpenStreetMap shift zone &amp; live Open-Meteo weather driving dynamic
-                  ₹2 / ₹4 Term Life pricing
+                  ₹2 / ₹4 Term Life &amp; PTD pricing
                 </CardDescription>
               </div>
 
@@ -676,7 +707,7 @@ export function RiderApp({
 
               <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500">
                 <span>
-                  Term Life Cover Tier:{" "}
+                  Term Life &amp; PTD Cover Tier:{" "}
                   <strong className="text-slate-700">
                     {formatINR(nextCoverAmount)}
                   </strong>{" "}
@@ -703,17 +734,24 @@ export function RiderApp({
                 <div>
                   <CardTitle>SBI Life Sachet Kavach Micro-Policy</CardTitle>
                   <CardDescription>
-                    Instant Paperless Term Life &amp; Permanent Total Disability Coverage
+                    Instant Paperless Term Life &amp; Permanent Total Disability (PTD) Coverage
                   </CardDescription>
                 </div>
               </div>
 
-              <Badge
-                variant={activeCover > 0 ? "emerald" : "outline"}
-                className="font-mono"
-              >
-                {selectedRider?.id || "NO-POLICY"}
-              </Badge>
+              <div className="flex flex-wrap items-center gap-2">
+                {isSettled && (
+                  <Badge variant="amber" className="font-bold">
+                    CLAIM SETTLED
+                  </Badge>
+                )}
+                <Badge
+                  variant={activeCover > 0 ? "emerald" : "outline"}
+                  className="font-mono"
+                >
+                  {selectedRider?.id || "NO-POLICY"}
+                </Badge>
+              </div>
             </div>
           </CardHeader>
 
@@ -741,13 +779,24 @@ export function RiderApp({
                     <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
                       Policy Status
                     </p>
-                    <p className="mt-0.5 text-sm font-bold text-[#059669]">
-                      {selectedRider.policy_status} • {selectedRider.rides_completed} rides
-                    </p>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                      {isSettled ? (
+                        <Badge variant="amber" className="text-[11px] font-bold">
+                          CLAIM SETTLED
+                        </Badge>
+                      ) : (
+                        <span className="text-sm font-bold text-[#059669]">
+                          {selectedRider.policy_status}
+                        </span>
+                      )}
+                      <span className="text-xs font-semibold text-slate-500">
+                        • {selectedRider.rides_completed} rides
+                      </span>
+                    </div>
                   </div>
                   <div>
                     <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
-                      Active Term Life Cover
+                      Active Term Life &amp; PTD Cover
                     </p>
                     <p
                       className={cn(
@@ -780,7 +829,7 @@ export function RiderApp({
                   <span>
                     Coverage Scope:{" "}
                     <strong>
-                      Term Life Death Benefit &amp; Permanent Total Disability Only
+                      Term Life Death Benefit &amp; 100% Permanent Total Disability (PTD) Only
                     </strong>
                   </span>
                   <span className="font-mono text-[#1E3A8A]">

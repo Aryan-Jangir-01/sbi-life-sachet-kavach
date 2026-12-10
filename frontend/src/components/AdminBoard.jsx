@@ -79,9 +79,20 @@ export function AdminBoard({
   const totalPremiumPool =
     summary?.total_premium_pool ??
     riders.reduce((acc, r) => acc + Number(r.total_premium_paid || 0), 0);
+  const settledPoliciesCount =
+    summary?.settled_policies ??
+    riders.filter((r) => String(r.policy_status || "").toUpperCase() === "CLAIM_SETTLED")
+      .length;
+  const activePoliciesCount =
+    summary?.active_policies ??
+    riders.filter((r) => String(r.policy_status || "ACTIVE").toUpperCase() === "ACTIVE")
+      .length;
   const totalActiveCover =
     summary?.total_active_cover ??
-    riders.reduce((acc, r) => acc + Number(r.active_cover || 0), 0);
+    riders
+      .filter((r) => String(r.policy_status || "ACTIVE").toUpperCase() === "ACTIVE")
+      .reduce((acc, r) => acc + Number(r.active_cover || 0), 0);
+  const highRiskDisplayCount = summary?.high_risk_shifts ?? highCount;
   const approvedClaims =
     summary?.approved_claims ??
     claims.filter((c) => String(c.status || "").toUpperCase().includes("APPROVED")).length;
@@ -121,13 +132,18 @@ export function AdminBoard({
                   Active Gig Policies
                 </p>
                 <p className="mt-1 text-3xl font-extrabold text-[#0F1E46]">
-                  {riders.length}
+                  {activePoliciesCount}
                 </p>
                 <p className="mt-1 text-xs text-slate-500">
                   Total Term Cover{" "}
                   <strong className="text-[#059669]">
                     {formatINR(totalActiveCover)}
                   </strong>
+                  {settledPoliciesCount > 0 && (
+                    <span className="ml-1 text-amber-700">
+                      • {activePoliciesCount} active, {settledPoliciesCount} settled
+                    </span>
+                  )}
                 </p>
               </div>
               <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-50 text-[#1E3A8A]">
@@ -166,7 +182,7 @@ export function AdminBoard({
                   High-Risk 2X Boosts
                 </p>
                 <p className="mt-1 text-3xl font-extrabold text-[#D97706]">
-                  {highCount}
+                  {highRiskDisplayCount}
                 </p>
                 <p className="mt-1 text-xs text-slate-500">
                   Rain/Night shifts at {formatINR(COVER_TIERS.highRiskCover)} Term Cover
@@ -190,7 +206,7 @@ export function AdminBoard({
                   {approvedClaims} / {claims.length}
                 </p>
                 <p className="mt-1 text-xs text-slate-500">
-                  Approved for instant nominee payout
+                  Approved for instant Death / 100% PTD payout
                 </p>
               </div>
               <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-100 text-[#0F1E46]">
@@ -289,7 +305,7 @@ export function AdminBoard({
               Claim Setu Instant Payout Feed
             </CardTitle>
             <CardDescription>
-              Verified Term Life claims submitted by rider nominees
+              Verified Term Life Death &amp; 100% PTD claims with instant IMPS/UPI payout feed
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -304,18 +320,39 @@ export function AdminBoard({
                   const approved = String(claim.status || "")
                     .toUpperCase()
                     .includes("APPROVED");
+                  const claimType = String(claim.claim_type || "DEATH").toUpperCase();
+                  const beneficiary =
+                    claim.beneficiary_name ||
+                    (claimType === "PTD" ? claim.rider_name : claim.nominee_name);
                   return (
                     <div
                       key={claim.id}
                       className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <Badge variant={approved ? "emerald" : "amber"}>
                             {claim.status}
                           </Badge>
+                          <Badge
+                            variant={claimType === "PTD" ? "default" : "navy"}
+                            className="text-[10px]"
+                          >
+                            {claimType}
+                          </Badge>
+                          <Badge variant="outline" className="text-[10px]">
+                            Beneficiary: {beneficiary}
+                          </Badge>
+                          {claim.upi_reference && (
+                            <Badge
+                              variant="emerald"
+                              className="font-mono text-[10px]"
+                            >
+                              {claim.upi_reference}
+                            </Badge>
+                          )}
                           <span className="font-mono text-[11px] text-slate-500">
-                            {claim.id} • {claim.rider_name} → {claim.nominee_name}
+                            {claim.id} • {claim.rider_name} → {beneficiary}
                           </span>
                         </div>
                         <span className="font-bold text-[#0F1E46]">

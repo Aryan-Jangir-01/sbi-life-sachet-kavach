@@ -45,7 +45,7 @@ export function Navbar({
                 SBI Life Sachet Kavach
               </h1>
               <p className="text-[11px] font-medium text-indigo-200">
-                Pay-As-You-Earn Micro Term-Life &amp; Permanent Disability Protection
+                Pay-As-You-Earn Term Life &amp; Permanent Total Disability (PTD) Protection
               </p>
             </div>
           </div>
@@ -130,7 +130,10 @@ export function Navbar({
               ) : (
                 riders.map((rider) => (
                   <option key={rider.id} value={rider.id} className="text-slate-900">
-                    {rider.name} ({rider.id}) • {formatINR(rider.active_cover)}
+                    {rider.name} ({rider.id}) •{" "}
+                    {String(rider.policy_status || "").toUpperCase() === "CLAIM_SETTLED"
+                      ? "CLAIM SETTLED"
+                      : formatINR(rider.active_cover)}
                   </option>
                 ))
               )}
@@ -177,7 +180,7 @@ export function Navbar({
 
           <span className="hidden items-center gap-1.5 text-[11px] text-emerald-300 md:inline-flex">
             <ShieldCheck className="h-3.5 w-3.5" />
-            Strictly Term Life Insurance (₹2 → ₹3L • ₹4 → ₹6L Night/Rain Boost)
+            Strictly Term Life &amp; Permanent Total Disability (PTD) Protection (₹2 → ₹3L • ₹4 → ₹6L Night/Rain Boost)
           </span>
         </div>
       </div>

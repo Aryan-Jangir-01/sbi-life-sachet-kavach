@@ -294,33 +294,73 @@ def extract_rider_from_voice(transcript: str, language: str = "hi-IN") -> dict[s
     return _local_extract_voice(transcript)
 
 
+def _safe_percentage(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(str(value).replace("%", "").strip())
+    except (TypeError, ValueError):
+        return None
+
+
 def verify_claim_document(
     rider_name: str,
     nominee_name: str,
     file_bytes: bytes | None,
     mime_type: str | None,
+    claim_type: str = "DEATH",
 ) -> tuple[str, str, bool]:
-    """Verify life insurance claim document via Gemini Vision or PIL metadata fallback.
+    """Verify Term Life Death or 100% PTD claim document via Gemini Vision or PIL fallback.
 
     Returns (ai_summary, ai_engine, verified_flag).
     """
-    if not file_bytes:
-        summary = (
-            f"Policy active with continuous pay-as-you-earn micro-deductions. "
-            f"Nominee {nominee_name} KYC matched for policyholder {rider_name}."
+    normalized_type = (claim_type or "DEATH").strip().upper()
+    if normalized_type not in {"DEATH", "PTD"}:
+        return (
+            f"Unsupported claim type '{claim_type}'. Only DEATH and 100% PTD claims are covered.",
+            "claim-type-guard",
+            False,
         )
+
+    if not file_bytes:
+        if normalized_type == "PTD":
+            summary = (
+                f"Policy active with continuous pay-as-you-earn micro-deductions. "
+                f"Surviving policyholder {rider_name} KYC matched for 100% Permanent Total Disability (PTD) benefit."
+            )
+        else:
+            summary = (
+                f"Policy active with continuous pay-as-you-earn micro-deductions. "
+                f"Nominee {nominee_name} KYC matched for policyholder {rider_name}."
+            )
         return summary, "ledger-kyc-check", True
 
     client = _get_gemini_client()
     if client is not None:
-        vision_prompt = (
-            "You are a Term Life Insurance claims verifier for SBI Life Sachet Kavach. "
-            "Inspect this image carefully and extract details from the Mortality / Death Certificate. "
-            f"Expected policyholder: {rider_name}. Expected nominee: {nominee_name}. "
-            "Return ONLY valid JSON with keys: "
-            '{"policyholder_name": string or null, "date_of_death": string or null, '
-            '"is_valid_mortality_doc": boolean, "summary": string (2 concise sentences)}.'
-        )
+        if normalized_type == "PTD":
+            vision_prompt = (
+                "You are a Term Life & 100% Permanent Total Disability (PTD) claims verifier for SBI Life Sachet Kavach. "
+                "Inspect this image carefully to verify whether it is an official Medical Board 100% Permanent Total Disability (PTD) Certificate. "
+                "CRITICAL POLICY RULE: Strictly accept ONLY 100% Permanent Total Disability (PTD). "
+                "Explicitly REJECT partial or temporary disability (<100%), Death/Mortality certificates (mark document_type='DEATH'), or unrelated documents. "
+                f"Expected surviving policyholder: {rider_name}. "
+                "Return ONLY valid JSON with keys: "
+                '{"policyholder_name": string or null, "document_type": "PTD" | "DEATH" | "PARTIAL_DISABILITY" | "OTHER", '
+                '"disability_percentage": number or null, "incident_date": string or null, '
+                '"is_valid_claim_doc": boolean, "summary": string (2 concise sentences)}.'
+            )
+        else:
+            vision_prompt = (
+                "You are a Term Life Mortality claims verifier for SBI Life Sachet Kavach. "
+                "Inspect this image carefully to verify whether it is an official Mortality / Death Certificate. "
+                "Explicitly REJECT disability certificates (mark document_type='PTD') or unrelated documents. "
+                f"Expected deceased policyholder: {rider_name}. Expected nominee: {nominee_name}. "
+                "Return ONLY valid JSON with keys: "
+                '{"policyholder_name": string or null, "document_type": "DEATH" | "PTD" | "PARTIAL_DISABILITY" | "OTHER", '
+                '"disability_percentage": number or null, "incident_date": string or null, '
+                '"is_valid_claim_doc": boolean, "summary": string (2 concise sentences)}.'
+            )
+
         result = _generate_json_with_fallback(
             client,
             [
@@ -331,22 +371,63 @@ def verify_claim_document(
         if result is not None:
             parsed, model_id = result
             ext_name = str(parsed.get("policyholder_name") or "").strip() or None
-            is_mortality = bool(parsed.get("is_valid_mortality_doc"))
+            detected_type = str(parsed.get("document_type") or "").strip().upper()
+            disability_pct = _safe_percentage(parsed.get("disability_percentage"))
+            is_valid = bool(
+                parsed.get("is_valid_claim_doc")
+                if "is_valid_claim_doc" in parsed
+                else parsed.get("is_valid_mortality_doc")
+            )
             summary = str(parsed.get("summary") or "").strip()
+
             if ext_name and not _names_match(ext_name, rider_name):
                 return (
                     f"Gemini Vision detected '{ext_name}' on document, which does not match policyholder '{rider_name}'. Flagged for manual verification.",
                     model_id,
                     False,
                 )
-            if not is_mortality:
+
+            if detected_type in {"DEATH", "PTD"} and detected_type != normalized_type:
                 return (
-                    summary or "Document does not appear to be a valid mortality or death certificate. Flagged for manual review.",
+                    f"Cross-type document mismatch: Gemini Vision detected a '{detected_type}' certificate, whereas the submitted claim type is '{normalized_type}'. Flagged for manual review.",
+                    model_id,
+                    False,
+                )
+
+            if normalized_type == "PTD":
+                if detected_type == "PARTIAL_DISABILITY" or (
+                    disability_pct is not None and disability_pct < 100.0
+                ):
+                    return (
+                        summary
+                        or "Document reflects partial or sub-100% disability. SBI Life Sachet Kavach covers 100% Permanent Total Disability (PTD) or Term Life Death only. Flagged for manual review.",
+                        model_id,
+                        False,
+                    )
+                if not is_valid or (detected_type and detected_type != "PTD"):
+                    return (
+                        summary
+                        or "Document is not a valid Medical Board 100% Permanent Total Disability (PTD) certificate. Flagged for manual review.",
+                        model_id,
+                        False,
+                    )
+                return (
+                    summary
+                    or f"Gemini Vision verified Medical Board 100% PTD record for surviving policyholder {rider_name}.",
+                    model_id,
+                    True,
+                )
+
+            if not is_valid or (detected_type and detected_type != "DEATH"):
+                return (
+                    summary
+                    or "Document does not appear to be a valid mortality or death certificate. Flagged for manual review.",
                     model_id,
                     False,
                 )
             return (
-                summary or f"Gemini Vision verified mortality record for {rider_name} and nominee {nominee_name}.",
+                summary
+                or f"Gemini Vision verified mortality record for {rider_name} and nominee {nominee_name}.",
                 model_id,
                 True,
             )
@@ -360,6 +441,14 @@ def verify_claim_document(
 
     embedded_name = info.get("sachet_name") or info.get("policyholder_name")
     embedded_cert = info.get("sachet_cert_id") or info.get("certificate_id")
+    embedded_doc_type = str(info.get("sachet_doc_type") or "").strip().upper()
+    if not embedded_doc_type:
+        if info.get("sachet_dod") or str(embedded_cert or "").startswith("CERT-SBISK-"):
+            embedded_doc_type = "DEATH"
+        elif str(embedded_cert or "").startswith("PTD-SBISK-"):
+            embedded_doc_type = "PTD"
+
+    embedded_pct = _safe_percentage(info.get("sachet_disability_pct"))
 
     if embedded_name and str(embedded_name).strip().lower() != rider_name.strip().lower():
         return (
@@ -368,14 +457,40 @@ def verify_claim_document(
             False,
         )
 
-    if embedded_name and embedded_cert:
+    if embedded_doc_type and embedded_doc_type != normalized_type:
         return (
-            f"Document {embedded_cert} scanned ({width}x{height}px). Policyholder {rider_name} and nominee {nominee_name} verified against active micro-deduction ledger.",
+            f"Cross-type document mismatch: uploaded certificate is '{embedded_doc_type}', whereas claim type is '{normalized_type}'. Flagged for SBI Life manual verification.",
+            "local-ocr-fallback",
+            False,
+        )
+
+    if normalized_type == "PTD" and embedded_pct is not None and embedded_pct < 100.0:
+        return (
+            f"Uploaded PTD certificate reports {embedded_pct:.0f}% disability; only 100% Permanent Total Disability (PTD) is eligible. Flagged for manual review.",
+            "local-ocr-fallback",
+            False,
+        )
+
+    if embedded_name and embedded_cert:
+        if normalized_type == "PTD":
+            return (
+                f"Medical Board 100% PTD certificate {embedded_cert} scanned ({width}x{height}px). Surviving policyholder {rider_name} verified against active micro-deduction ledger.",
+                "local-ocr-fallback",
+                True,
+            )
+        return (
+            f"Mortality certificate {embedded_cert} scanned ({width}x{height}px). Policyholder {rider_name} and nominee {nominee_name} verified against active micro-deduction ledger.",
             "local-ocr-fallback",
             True,
         )
 
     if width >= 100 and height >= 100 and stddev >= 1.0:
+        if normalized_type == "PTD":
+            return (
+                f"Medical Board 100% PTD image scanned ({width}x{height}px). Surviving policyholder {rider_name} verified with active micro-term & PTD ledger.",
+                "local-ocr-fallback",
+                True,
+            )
         return (
             f"Document image scanned ({width}x{height}px). Policyholder {rider_name} and nominee {nominee_name} verified with active micro-term ledger.",
             "local-ocr-fallback",

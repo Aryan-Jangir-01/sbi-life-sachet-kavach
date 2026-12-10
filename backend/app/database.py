@@ -168,6 +168,10 @@ class SachetKavachDB:
                     rider_id TEXT NOT NULL REFERENCES riders(id) ON DELETE CASCADE,
                     rider_name TEXT NOT NULL,
                     nominee_name TEXT NOT NULL,
+                    claim_type TEXT NOT NULL DEFAULT 'DEATH',
+                    incident_date TEXT,
+                    beneficiary_name TEXT,
+                    upi_reference TEXT,
                     payout_amount INTEGER NOT NULL,
                     ai_verification TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'APPROVED FOR INSTANT PAYOUT',
@@ -175,6 +179,18 @@ class SachetKavachDB:
                 );
                 """
             )
+            existing_claim_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(claims)").fetchall()
+            }
+            claim_migrations = (
+                ("claim_type", "TEXT NOT NULL DEFAULT 'DEATH'"),
+                ("incident_date", "TEXT"),
+                ("beneficiary_name", "TEXT"),
+                ("upi_reference", "TEXT"),
+            )
+            for col_name, col_def in claim_migrations:
+                if col_name not in existing_claim_cols:
+                    conn.execute(f"ALTER TABLE claims ADD COLUMN {col_name} {col_def}")
             count = conn.execute("SELECT COUNT(*) FROM riders").fetchone()[0]
             if count == 0:
                 seed_rider, seed_txn = self._seed_records()
@@ -255,11 +271,25 @@ class SachetKavachDB:
 
     @staticmethod
     def _normalize_claim(row: dict[str, Any]) -> dict[str, Any]:
+        raw_type = str(row.get("claim_type") or "DEATH").strip().upper()
+        claim_type = raw_type if raw_type in {"DEATH", "PTD"} else "DEATH"
+        rider_name = str(row["rider_name"])
+        nominee_name = str(row["nominee_name"])
+        default_beneficiary = rider_name if claim_type == "PTD" else nominee_name
+        raw_incident = row.get("incident_date")
+        raw_beneficiary = row.get("beneficiary_name")
+        raw_upi = row.get("upi_reference")
         return {
             "id": str(row["id"]),
             "rider_id": str(row["rider_id"]),
-            "rider_name": str(row["rider_name"]),
-            "nominee_name": str(row["nominee_name"]),
+            "rider_name": rider_name,
+            "nominee_name": nominee_name,
+            "claim_type": claim_type,
+            "incident_date": str(raw_incident).strip() if raw_incident else None,
+            "beneficiary_name": (
+                str(raw_beneficiary).strip() if raw_beneficiary else default_beneficiary
+            ),
+            "upi_reference": str(raw_upi).strip() if raw_upi else None,
             "payout_amount": int(float(row["payout_amount"])),
             "ai_verification": str(row["ai_verification"]),
             "status": str(row.get("status") or "APPROVED FOR INSTANT PAYOUT"),
@@ -469,13 +499,60 @@ class SachetKavachDB:
 
         return await asyncio.to_thread(_sqlite_exec)
 
-    async def insert_claim(self, claim: dict[str, Any]) -> dict[str, Any]:
-        now_iso = claim.get("created_at") or datetime.now(timezone.utc).isoformat()
-        payload = {**claim, "created_at": now_iso}
+    async def mark_policy_settled(self, rider_id: str) -> dict[str, Any] | None:
+        """Transition a rider's policy_status from ACTIVE to CLAIM_SETTLED."""
+        safe_id = validate_identifier(rider_id, "rider_id")
 
         if self.mongo_db is not None:
             def _mongo_exec():
-                doc = self._normalize_claim(payload)
+                updated = self.mongo_db["riders"].find_one_and_update(
+                    {"id": safe_id},
+                    {"$set": {"policy_status": "CLAIM_SETTLED"}},
+                    projection={"_id": 0},
+                    return_document=ReturnDocument.AFTER,
+                )
+                return self._normalize_rider(updated) if updated else None
+
+            return await asyncio.to_thread(_mongo_exec)
+
+        if self.client is not None:
+            def _supa_exec():
+                res = (
+                    self.client.table("riders")
+                    .update({"policy_status": "CLAIM_SETTLED"})
+                    .eq("id", safe_id)
+                    .execute()
+                )
+                if res.data:
+                    return self._normalize_rider(res.data[0])
+                fetched = self.client.table("riders").select("*").eq("id", safe_id).execute()
+                return self._normalize_rider(fetched.data[0]) if fetched.data else None
+
+            return await asyncio.to_thread(_supa_exec)
+
+        def _sqlite_exec():
+            with self._connect_sqlite() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    "UPDATE riders SET policy_status = 'CLAIM_SETTLED' WHERE id = ?",
+                    (safe_id,),
+                )
+                if cur.rowcount == 0:
+                    conn.rollback()
+                    return None
+                row = conn.execute("SELECT * FROM riders WHERE id = ?", (safe_id,)).fetchone()
+                conn.commit()
+                return self._normalize_rider(dict(row)) if row else None
+
+        return await asyncio.to_thread(_sqlite_exec)
+
+    async def insert_claim(self, claim: dict[str, Any]) -> dict[str, Any]:
+        now_iso = claim.get("created_at") or datetime.now(timezone.utc).isoformat()
+        payload = {**claim, "created_at": now_iso}
+        doc = self._normalize_claim(payload)
+
+        if self.mongo_db is not None:
+            def _mongo_exec():
                 self.mongo_db["claims"].insert_one(dict(doc))
                 return doc
 
@@ -483,8 +560,8 @@ class SachetKavachDB:
 
         if self.client is not None:
             def _supa_exec():
-                res = self.client.table("claims").insert(payload).execute()
-                return res.data[0] if res.data else payload
+                res = self.client.table("claims").insert(dict(doc)).execute()
+                return res.data[0] if res.data else dict(doc)
 
             created = await asyncio.to_thread(_supa_exec)
             return self._normalize_claim(created)
@@ -496,22 +573,27 @@ class SachetKavachDB:
                     """
                     INSERT INTO claims (
                         id, rider_id, rider_name, nominee_name,
+                        claim_type, incident_date, beneficiary_name, upi_reference,
                         payout_amount, ai_verification, status, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        payload["id"],
-                        payload["rider_id"],
-                        payload["rider_name"],
-                        payload["nominee_name"],
-                        int(payload["payout_amount"]),
-                        payload["ai_verification"],
-                        payload["status"],
-                        payload["created_at"],
+                        doc["id"],
+                        doc["rider_id"],
+                        doc["rider_name"],
+                        doc["nominee_name"],
+                        doc["claim_type"],
+                        doc["incident_date"],
+                        doc["beneficiary_name"],
+                        doc["upi_reference"],
+                        doc["payout_amount"],
+                        doc["ai_verification"],
+                        doc["status"],
+                        doc["created_at"],
                     ),
                 )
                 conn.commit()
-            return self._normalize_claim(payload)
+            return doc
 
         return await asyncio.to_thread(_sqlite_exec)
 
@@ -568,6 +650,9 @@ class SachetKavachDB:
                     .sort("created_at", DESCENDING)
                     .limit(20)
                 )
+                all_txn_meta = list(
+                    self.mongo_db["micro_transactions"].find({}, {"_id": 0, "risk_level": 1})
+                )
                 claims = list(
                     self.mongo_db["claims"]
                     .find({}, {"_id": 0})
@@ -577,6 +662,10 @@ class SachetKavachDB:
                     "riders": [self._normalize_rider(r) for r in riders],
                     "transactions": [self._normalize_txn(t) for t in txns],
                     "claims": [self._normalize_claim(c) for c in claims],
+                    "total_transactions": len(all_txn_meta),
+                    "high_risk_shifts": sum(
+                        1 for t in all_txn_meta if "HIGH" in str(t.get("risk_level") or "").upper()
+                    ),
                 }
 
             return await asyncio.to_thread(_mongo_exec)
@@ -600,6 +689,13 @@ class SachetKavachDB:
                     .data
                     or []
                 )
+                all_txn_meta = (
+                    self.client.table("micro_transactions")
+                    .select("risk_level")
+                    .execute()
+                    .data
+                    or []
+                )
                 claims = (
                     self.client.table("claims")
                     .select("*")
@@ -612,6 +708,10 @@ class SachetKavachDB:
                     "riders": [self._normalize_rider(r) for r in riders],
                     "transactions": [self._normalize_txn(t) for t in txns],
                     "claims": [self._normalize_claim(c) for c in claims],
+                    "total_transactions": len(all_txn_meta),
+                    "high_risk_shifts": sum(
+                        1 for t in all_txn_meta if "HIGH" in str(t.get("risk_level") or "").upper()
+                    ),
                 }
 
             return await asyncio.to_thread(_supa_exec)
@@ -622,11 +722,21 @@ class SachetKavachDB:
                 txns = conn.execute(
                     "SELECT * FROM micro_transactions ORDER BY created_at DESC LIMIT 20"
                 ).fetchall()
+                txn_stats = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total_cnt,
+                        COALESCE(SUM(CASE WHEN UPPER(risk_level) LIKE '%HIGH%' THEN 1 ELSE 0 END), 0) AS high_cnt
+                    FROM micro_transactions
+                    """
+                ).fetchone()
                 claims = conn.execute("SELECT * FROM claims ORDER BY created_at DESC").fetchall()
                 return {
                     "riders": [self._normalize_rider(dict(r)) for r in riders],
                     "transactions": [self._normalize_txn(dict(t)) for t in txns],
                     "claims": [self._normalize_claim(dict(c)) for c in claims],
+                    "total_transactions": int(txn_stats["total_cnt"] if txn_stats else 0),
+                    "high_risk_shifts": int(txn_stats["high_cnt"] if txn_stats else 0),
                 }
 
         return await asyncio.to_thread(_sqlite_exec)

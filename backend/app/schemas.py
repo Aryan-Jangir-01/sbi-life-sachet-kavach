@@ -43,11 +43,33 @@ class TransactionOut(BaseModel):
     created_at: str
 
 
+class ContinuityAuditOut(BaseModel):
+    policy_is_active: bool
+    has_paid_premium: bool
+    trailing_7day_rides: int
+    continuity_passed: bool
+    reason: str
+
+
+class UpiReceiptOut(BaseModel):
+    upi_reference: str
+    beneficiary_name: str
+    beneficiary_role: str
+    payout_amount: int
+    claim_type: str
+    settlement_rail: str
+    settled_at: str
+
+
 class ClaimOut(BaseModel):
     id: str
     rider_id: str
     rider_name: str
     nominee_name: str
+    claim_type: str = "DEATH"
+    incident_date: str | None = None
+    beneficiary_name: str | None = None
+    upi_reference: str | None = None
     payout_amount: int
     ai_verification: str
     status: str
@@ -58,3 +80,6 @@ class ClaimResponse(BaseModel):
     claim: ClaimOut
     ai_engine: str
     ledger_active_rides: int
+    continuity_audit: ContinuityAuditOut
+    upi_receipt: UpiReceiptOut | None = None
+    policy_status: str
