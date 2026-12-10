@@ -128,7 +128,7 @@ def create_app(
             "storage_mode": db.storage_mode,
             "storage_error": db.storage_error,
             "gemini_connected": resolved_settings.gemini_enabled,
-            "ai_mode": "gemini-2.5-flash" if resolved_settings.gemini_enabled else "local-fallback",
+            "ai_mode": "gemini-3.5-flash-lite" if resolved_settings.gemini_enabled else "local-fallback",
             "ml_model": risk_engine.model_name,
             "ml_train_ms": risk_engine.train_duration_ms,
             "frontend_bundled": index_file.is_file(),

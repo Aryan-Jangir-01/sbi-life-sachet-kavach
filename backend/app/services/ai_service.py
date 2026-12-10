@@ -224,6 +224,51 @@ def _local_extract_voice(transcript: str) -> dict[str, Any]:
     }
 
 
+GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-2.5-flash",
+)
+
+
+def _generate_json_with_fallback(
+    client: genai.Client,
+    contents: Any,
+) -> tuple[dict[str, Any], str] | None:
+    for model_id in GEMINI_MODELS:
+        try:
+            res = client.models.generate_content(
+                model=model_id,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.1,
+                ),
+            )
+            parsed = json.loads(_strip_json_fences(res.text or "{}"))
+            if isinstance(parsed, dict):
+                return parsed, model_id
+        except Exception:
+            continue
+    return None
+
+
+def _names_match(extracted_name: str | None, expected_name: str) -> bool:
+    if not extracted_name or not expected_name:
+        return False
+    norm_a = " ".join(re.sub(r"[^a-z0-9\s]", " ", extracted_name.lower()).split())
+    norm_b = " ".join(re.sub(r"[^a-z0-9\s]", " ", expected_name.lower()).split())
+    if not norm_a or not norm_b:
+        return False
+    if norm_a == norm_b or norm_a in norm_b or norm_b in norm_a:
+        return True
+    tokens_a = set(norm_a.split())
+    tokens_b = set(norm_b.split())
+    return bool(tokens_a & tokens_b) and (
+        len(tokens_a & tokens_b) / max(len(tokens_b), 1) >= 0.5
+    )
+
+
 def extract_rider_from_voice(transcript: str, language: str = "hi-IN") -> dict[str, Any]:
     """Extract gig worker onboarding JSON from Hindi/Hinglish/English speech transcript."""
     client = _get_gemini_client()
@@ -233,16 +278,9 @@ def extract_rider_from_voice(transcript: str, language: str = "hi-IN") -> dict[s
         Transcript: "{transcript}"
         Return ONLY valid JSON with keys: "name" (string), "age" (int), "nominee_name" (string), "nominee_relation" (string).
         """
-        try:
-            res = client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.1,
-                ),
-            )
-            parsed = json.loads(_strip_json_fences(res.text or "{}"))
+        result = _generate_json_with_fallback(client, prompt)
+        if result is not None:
+            parsed, model_id = result
             raw_age = parsed.get("age")
             age_val = int(raw_age) if raw_age is not None and str(raw_age).strip().isdigit() else 25
             return {
@@ -250,10 +288,8 @@ def extract_rider_from_voice(transcript: str, language: str = "hi-IN") -> dict[s
                 "age": age_val,
                 "nominee_name": _clean_person_name(str(parsed.get("nominee_name") or "")) or "Rekha Verma",
                 "nominee_relation": _canonical_relation(str(parsed.get("nominee_relation") or "Family")),
-                "ai_engine": "gemini-2.5-flash",
+                "ai_engine": model_id,
             }
-        except Exception:
-            pass
 
     return _local_extract_voice(transcript)
 
@@ -264,7 +300,7 @@ def verify_claim_document(
     file_bytes: bytes | None,
     mime_type: str | None,
 ) -> tuple[str, str, bool]:
-    """Verify life insurance claim document via Gemini 2.5 Flash Vision or PIL metadata fallback.
+    """Verify life insurance claim document via Gemini Vision or PIL metadata fallback.
 
     Returns (ai_summary, ai_engine, verified_flag).
     """
@@ -277,22 +313,43 @@ def verify_claim_document(
 
     client = _get_gemini_client()
     if client is not None:
-        try:
-            res = client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=[
-                    types.Part.from_bytes(data=file_bytes, mime_type=mime_type or "image/jpeg"),
-                    (
-                        f"Verify this Term Life insurance mortality/claim document for policyholder "
-                        f"{rider_name} and nominee {nominee_name} in 2 short sentences."
-                    ),
-                ],
+        vision_prompt = (
+            "You are a Term Life Insurance claims verifier for SBI Life Sachet Kavach. "
+            "Inspect this image carefully and extract details from the Mortality / Death Certificate. "
+            f"Expected policyholder: {rider_name}. Expected nominee: {nominee_name}. "
+            "Return ONLY valid JSON with keys: "
+            '{"policyholder_name": string or null, "date_of_death": string or null, '
+            '"is_valid_mortality_doc": boolean, "summary": string (2 concise sentences)}.'
+        )
+        result = _generate_json_with_fallback(
+            client,
+            [
+                types.Part.from_bytes(data=file_bytes, mime_type=mime_type or "image/jpeg"),
+                vision_prompt,
+            ],
+        )
+        if result is not None:
+            parsed, model_id = result
+            ext_name = str(parsed.get("policyholder_name") or "").strip() or None
+            is_mortality = bool(parsed.get("is_valid_mortality_doc"))
+            summary = str(parsed.get("summary") or "").strip()
+            if ext_name and not _names_match(ext_name, rider_name):
+                return (
+                    f"Gemini Vision detected '{ext_name}' on document, which does not match policyholder '{rider_name}'. Flagged for manual verification.",
+                    model_id,
+                    False,
+                )
+            if not is_mortality:
+                return (
+                    summary or "Document does not appear to be a valid mortality or death certificate. Flagged for manual review.",
+                    model_id,
+                    False,
+                )
+            return (
+                summary or f"Gemini Vision verified mortality record for {rider_name} and nominee {nominee_name}.",
+                model_id,
+                True,
             )
-            text = (res.text or "").strip()
-            if text:
-                return text, "gemini-2.5-flash", True
-        except Exception:
-            pass
 
     # Local PIL validation & embedded sample certificate metadata verification
     with Image.open(io.BytesIO(file_bytes)) as img:
