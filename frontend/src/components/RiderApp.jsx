@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -9,16 +9,20 @@ import {
   Compass,
   Cpu,
   Download,
+  ExternalLink,
   History,
   Loader2,
+  LocateFixed,
   MapPin,
   Moon,
   Navigation,
   QrCode,
+  Search,
   ShieldCheck,
   Sun,
   Wallet,
   Wind,
+  X,
   Zap,
 } from "lucide-react";
 import {
@@ -28,11 +32,15 @@ import {
   getWeatherPreview,
   verifyCoiQr,
 } from "@/lib/api";
-import { computeStaticCoiSig } from "@/lib/staticEngine";
+import {
+  computeStaticCoiSig,
+  staticGetWeatherPreview,
+} from "@/lib/staticEngine";
 import {
   CITY_HUBS,
   COVER_TIERS,
   RIDE_EARNING_PRESETS,
+  searchLocalPlaces,
 } from "@/lib/constants";
 import { cn, formatINR, formatShortDateTime } from "@/lib/utils";
 import { LeafletRiskMap } from "@/components/LeafletRiskMap";
@@ -94,6 +102,251 @@ function parseRiskScore(value) {
   return Math.min(1, Math.max(0, num));
 }
 
+const NOMINATIM_BASE_URL = "https://nominatim.openstreetmap.org";
+
+/** Parse "lat, lon" or "lat lon" coordinate strings into validated WGS84 coordinates. */
+function parseCoordinateQuery(rawQuery) {
+  const match = String(rawQuery || "")
+    .trim()
+    .match(
+      /^([+-]?\d+(?:\.\d+)?)\s*(?:°\s*[NS]?)?\s*[,\s]\s*([+-]?\d+(?:\.\d+)?)\s*(?:°\s*[EW]?)?$/i
+    );
+  if (!match) return null;
+  const lat = Number(match[1]);
+  const lon = Number(match[2]);
+  if (
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lon) ||
+    lat < -90 ||
+    lat > 90 ||
+    lon < -180 ||
+    lon > 180
+  ) {
+    return null;
+  }
+  return {
+    lat: Number(lat.toFixed(6)),
+    lon: Number(lon.toFixed(6)),
+  };
+}
+
+function buildHubAddress(hub) {
+  if (hub?.address) return hub.address;
+  return [hub?.hubLabel, hub?.name, "India"].filter(Boolean).join(", ");
+}
+
+function normalizeLocalPlace(place) {
+  const lat = Number(place.lat);
+  const lon = Number(place.lon);
+  const title = String(place.name || place.city || "Delivery Zone").trim();
+  const subtitle = [place.city, place.hubLabel]
+    .filter((part) => part && part.toLowerCase() !== title.toLowerCase())
+    .join(" • ");
+  return {
+    id: place.id || `local-${lat.toFixed(4)}-${lon.toFixed(4)}`,
+    name: title.slice(0, 76),
+    subtitle: subtitle || place.address || "India Delivery Hub",
+    hubLabel: place.hubLabel || place.city || title,
+    address: place.address || [place.hubLabel, place.city, "India"].filter(Boolean).join(", "),
+    lat,
+    lon,
+    source: "local",
+  };
+}
+
+function formatNominatimSearchItem(item) {
+  const lat = Number(item?.lat);
+  const lon = Number(item?.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+
+  const addr = item.address || {};
+  const displayParts = String(item.display_name || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const rawTitle =
+    String(item.name || "").trim() ||
+    addr.suburb ||
+    addr.neighbourhood ||
+    addr.road ||
+    addr.city_district ||
+    addr.city ||
+    addr.town ||
+    addr.village ||
+    displayParts[0] ||
+    "Pinned Location";
+
+  const locality =
+    addr.suburb || addr.neighbourhood || addr.road || addr.city_district || "";
+  const city =
+    addr.city || addr.town || addr.village || addr.state_district || "";
+  const state = addr.state || "";
+
+  const subtitleParts = [];
+  for (const part of [locality, city, state]) {
+    if (
+      part &&
+      part.toLowerCase() !== rawTitle.toLowerCase() &&
+      !subtitleParts.some((existing) => existing.toLowerCase() === part.toLowerCase())
+    ) {
+      subtitleParts.push(part);
+    }
+  }
+
+  const subtitle =
+    subtitleParts.join(", ") || displayParts.slice(1, 4).join(", ") || "India";
+
+  return {
+    id: `osm-${item.place_id || `${lat.toFixed(4)}-${lon.toFixed(4)}`}`,
+    name: rawTitle.slice(0, 76),
+    subtitle,
+    hubLabel: [locality || rawTitle, city || state].filter(Boolean).join(", ") || rawTitle,
+    address: item.display_name || subtitle || rawTitle,
+    lat: Number(lat.toFixed(6)),
+    lon: Number(lon.toFixed(6)),
+    source: "osm",
+  };
+}
+
+function mergeAndDedupePlaces(localMatches, remoteMatches, coordMatch) {
+  const merged = [];
+
+  if (coordMatch) {
+    merged.push({
+      id: `coord-${coordMatch.lat.toFixed(4)}-${coordMatch.lon.toFixed(4)}`,
+      name: `Coordinates (${coordMatch.lat.toFixed(4)}, ${coordMatch.lon.toFixed(4)})`,
+      subtitle: "Jump directly to exact latitude & longitude",
+      hubLabel: "Direct Coordinate Pin",
+      address: `${coordMatch.lat.toFixed(5)}, ${coordMatch.lon.toFixed(5)}`,
+      lat: coordMatch.lat,
+      lon: coordMatch.lon,
+      source: "coords",
+    });
+  }
+
+  const addUnique = (candidate) => {
+    if (!candidate || !Number.isFinite(candidate.lat) || !Number.isFinite(candidate.lon)) {
+      return;
+    }
+    const isDup = merged.some(
+      (existing) =>
+        (Math.abs(existing.lat - candidate.lat) < 0.002 &&
+          Math.abs(existing.lon - candidate.lon) < 0.002) ||
+        (existing.name.toLowerCase() === candidate.name.toLowerCase() &&
+          Math.abs(existing.lat - candidate.lat) < 0.12 &&
+          Math.abs(existing.lon - candidate.lon) < 0.12)
+    );
+    if (!isDup) merged.push(candidate);
+  };
+
+  for (const local of localMatches) {
+    addUnique(normalizeLocalPlace(local));
+  }
+  for (const remote of remoteMatches) {
+    addUnique(remote);
+  }
+
+  return merged.slice(0, 7);
+}
+
+async function fetchNominatimForward(query, signal) {
+  const url = `${NOMINATIM_BASE_URL}/search?format=jsonv2&countrycodes=in&limit=6&addressdetails=1&q=${encodeURIComponent(
+    query
+  )}`;
+  const response = await fetch(url, {
+    headers: { Accept: "application/json" },
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(`Nominatim search failed (${response.status})`);
+  }
+  const data = await response.json();
+  if (!Array.isArray(data)) return [];
+  return data.map(formatNominatimSearchItem).filter(Boolean);
+}
+
+async function reverseGeocodeCoordinates(lat, lon, sourceType, signal) {
+  const fallbackLabel =
+    sourceType === "gps"
+      ? `Live GPS (${lat.toFixed(4)}, ${lon.toFixed(4)})`
+      : sourceType === "search"
+        ? `Coordinates (${lat.toFixed(4)}, ${lon.toFixed(4)})`
+        : `Custom Pin (${lat.toFixed(4)}, ${lon.toFixed(4)})`;
+
+  const fallbackResult = {
+    name: fallbackLabel,
+    hubLabel:
+      sourceType === "gps" ? "Live GPS Coordinates" : "Custom Map Coordinates",
+    address: `${lat.toFixed(5)}, ${lon.toFixed(5)}, India`,
+  };
+
+  try {
+    const url = `${NOMINATIM_BASE_URL}/reverse?format=jsonv2&lat=${encodeURIComponent(
+      lat
+    )}&lon=${encodeURIComponent(lon)}&addressdetails=1`;
+    const response = await fetch(url, {
+      headers: { Accept: "application/json" },
+      signal,
+    });
+    if (!response.ok) return fallbackResult;
+    const data = await response.json();
+    const addr = data?.address || {};
+    const area =
+      addr.suburb ||
+      addr.neighbourhood ||
+      addr.road ||
+      addr.hamlet ||
+      addr.city_district ||
+      "";
+    const cityOrTown =
+      addr.city ||
+      addr.town ||
+      addr.village ||
+      addr.state_district ||
+      addr.state ||
+      "";
+
+    const resolvedName =
+      String(data?.name || "").trim() ||
+      area ||
+      cityOrTown ||
+      fallbackLabel;
+    const hubLabelParts = [area, cityOrTown].filter(
+      (part, idx, arr) =>
+        part && arr.findIndex((p) => p.toLowerCase() === part.toLowerCase()) === idx
+    );
+
+    return {
+      name: resolvedName.slice(0, 76),
+      hubLabel: hubLabelParts.join(", ") || fallbackResult.hubLabel,
+      address: data?.display_name || fallbackResult.address,
+    };
+  } catch (err) {
+    if (err?.name === "AbortError") throw err;
+    return fallbackResult;
+  }
+}
+
+const PIN_SOURCE_META = {
+  hub: {
+    label: "Hub",
+    badgeVariant: "navy",
+  },
+  search: {
+    label: "Searched",
+    badgeVariant: "default",
+  },
+  gps: {
+    label: "Live GPS",
+    badgeVariant: "emerald",
+  },
+  "map-click": {
+    label: "Custom Pin",
+    badgeVariant: "amber",
+  },
+};
+
 export function RiderApp({
   selectedRider,
   backendOnline,
@@ -112,9 +365,42 @@ export function RiderApp({
   const [transactions, setTransactions] = useState([]);
   const [loadingTxns, setLoadingTxns] = useState(false);
 
-  const [selectedHub, setSelectedHub] = useState(CITY_HUBS[0]);
+  const [selectedHub, setSelectedHub] = useState(() => ({
+    ...CITY_HUBS[0],
+    address: buildHubAddress(CITY_HUBS[0]),
+  }));
+  const [mapStyle, setMapStyle] = useState("hybrid");
+  const [zoomLevel, setZoomLevel] = useState(14);
+  const [pinSource, setPinSource] = useState("hub");
+  const [locationAccuracyM, setLocationAccuracyM] = useState(null);
+  const [autoOpenPopup, setAutoOpenPopup] = useState(true);
+
+  const [locationQuery, setLocationQuery] = useState("");
+  const [searchResults, setSearchResults] = useState([]);
+  const [searchingPlaces, setSearchingPlaces] = useState(false);
+  const [searchDropdownOpen, setSearchDropdownOpen] = useState(false);
+  const [highlightedIndex, setHighlightedIndex] = useState(-1);
+  const [searchStatusMessage, setSearchStatusMessage] = useState(null);
+
+  const [locatingGps, setLocatingGps] = useState(false);
+  const [gpsStatus, setGpsStatus] = useState(null);
+  const [reverseGeocoding, setReverseGeocoding] = useState(false);
+
   const [weatherPreview, setWeatherPreview] = useState(null);
   const [loadingWeather, setLoadingWeather] = useState(false);
+
+  const searchWrapperRef = useRef(null);
+  const searchInputRef = useRef(null);
+  const suppressNextSearchRef = useRef(false);
+  const searchDebounceTimerRef = useRef(null);
+  const searchAbortRef = useRef(null);
+  const searchRequestIdRef = useRef(0);
+  const searchResultsQueryRef = useRef("");
+  const reverseGeoAbortRef = useRef(null);
+  const reverseGeoRequestIdRef = useRef(0);
+  const gpsRequestIdRef = useRef(0);
+  const selectedHubCityRef = useRef(CITY_HUBS[0].name);
+  selectedHubCityRef.current = selectedHub.name;
 
   const [downloadingCoi, setDownloadingCoi] = useState(false);
   const [coiFeedback, setCoiFeedback] = useState(null);
@@ -242,15 +528,19 @@ export function RiderApp({
   }, [selectedRider?.id, backendOnline, loadTransactions]);
 
   useEffect(() => {
-    if (!backendOnline) return;
     let cancelled = false;
     setLoadingWeather(true);
-    void getWeatherPreview({
+    const weatherArgs = {
       lat: selectedHub.lat,
       lon: selectedHub.lon,
       isRainOrNight,
-      city: selectedHub.name,
-    })
+      city: String(selectedHubCityRef.current || "Bengaluru").slice(0, 80),
+    };
+    const previewCall = backendOnline
+      ? getWeatherPreview(weatherArgs)
+      : staticGetWeatherPreview(weatherArgs);
+
+    void previewCall
       .then((res) => {
         if (!cancelled) setWeatherPreview(res);
       })
@@ -263,7 +553,432 @@ export function RiderApp({
     return () => {
       cancelled = true;
     };
-  }, [selectedHub.lat, selectedHub.lon, selectedHub.name, isRainOrNight, backendOnline]);
+  }, [selectedHub.lat, selectedHub.lon, isRainOrNight, backendOnline]);
+
+  useEffect(() => {
+    const handleOutsideClick = (event) => {
+      if (
+        searchWrapperRef.current &&
+        !searchWrapperRef.current.contains(event.target)
+      ) {
+        setSearchDropdownOpen(false);
+        setHighlightedIndex(-1);
+      }
+    };
+    document.addEventListener("mousedown", handleOutsideClick);
+    return () => {
+      document.removeEventListener("mousedown", handleOutsideClick);
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (searchDebounceTimerRef.current) {
+        window.clearTimeout(searchDebounceTimerRef.current);
+      }
+      searchAbortRef.current?.abort();
+      reverseGeoAbortRef.current?.abort();
+    };
+  }, []);
+
+  const cancelPendingSearch = useCallback(() => {
+    searchRequestIdRef.current += 1;
+    if (searchDebounceTimerRef.current) {
+      window.clearTimeout(searchDebounceTimerRef.current);
+      searchDebounceTimerRef.current = null;
+    }
+    searchAbortRef.current?.abort();
+    searchAbortRef.current = null;
+    setSearchingPlaces(false);
+  }, []);
+
+  const enrichPinnedLocationAddress = useCallback(async (lat, lon, sourceType) => {
+    reverseGeoAbortRef.current?.abort();
+    const controller = new AbortController();
+    reverseGeoAbortRef.current = controller;
+    const reqId = ++reverseGeoRequestIdRef.current;
+    setReverseGeocoding(true);
+
+    try {
+      const resolved = await reverseGeocodeCoordinates(
+        lat,
+        lon,
+        sourceType,
+        controller.signal
+      );
+      if (reqId !== reverseGeoRequestIdRef.current) return;
+      setSelectedHub((prev) => {
+        if (
+          Math.abs(prev.lat - lat) > 1e-5 ||
+          Math.abs(prev.lon - lon) > 1e-5
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          name: resolved.name,
+          hubLabel: resolved.hubLabel,
+          address: resolved.address,
+        };
+      });
+    } catch (err) {
+      if (err?.name !== "AbortError" && reqId === reverseGeoRequestIdRef.current) {
+        setSelectedHub((prev) => ({
+          ...prev,
+          address: prev.address || `${lat.toFixed(5)}, ${lon.toFixed(5)}, India`,
+        }));
+      }
+    } finally {
+      if (reqId === reverseGeoRequestIdRef.current) {
+        setReverseGeocoding(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (suppressNextSearchRef.current) {
+      suppressNextSearchRef.current = false;
+      return;
+    }
+
+    const trimmed = locationQuery.trim();
+    if (!trimmed) {
+      cancelPendingSearch();
+      setSearchResults([]);
+      setSearchDropdownOpen(false);
+      setHighlightedIndex(-1);
+      setSearchStatusMessage(null);
+      return;
+    }
+
+    const coordMatch = parseCoordinateQuery(trimmed);
+    const localMatches =
+      typeof searchLocalPlaces === "function" ? searchLocalPlaces(trimmed) : [];
+    const instantMerged = mergeAndDedupePlaces(localMatches, [], coordMatch);
+
+    setSearchResults(instantMerged);
+    searchResultsQueryRef.current = trimmed;
+    setHighlightedIndex(instantMerged.length > 0 ? 0 : -1);
+    setSearchDropdownOpen(instantMerged.length > 0 || trimmed.length >= 2);
+    setSearchStatusMessage(null);
+
+    if (coordMatch || trimmed.length < 2) {
+      cancelPendingSearch();
+      return;
+    }
+
+    if (searchDebounceTimerRef.current) {
+      window.clearTimeout(searchDebounceTimerRef.current);
+    }
+    searchAbortRef.current?.abort();
+    const reqId = ++searchRequestIdRef.current;
+    setSearchingPlaces(true);
+
+    searchDebounceTimerRef.current = window.setTimeout(async () => {
+      const controller = new AbortController();
+      searchAbortRef.current = controller;
+      try {
+        const remotePlaces = await fetchNominatimForward(
+          trimmed,
+          controller.signal
+        );
+        if (reqId !== searchRequestIdRef.current) return;
+        const combined = mergeAndDedupePlaces(
+          localMatches,
+          remotePlaces,
+          coordMatch
+        );
+        setSearchResults(combined);
+        searchResultsQueryRef.current = trimmed;
+        setHighlightedIndex(combined.length > 0 ? 0 : -1);
+        setSearchDropdownOpen(true);
+        if (combined.length === 0) {
+          setSearchStatusMessage(
+            `No Indian locations matched "${trimmed}". Try a city/locality or lat, lon.`
+          );
+        }
+      } catch (err) {
+        if (err?.name === "AbortError" || reqId !== searchRequestIdRef.current) {
+          return;
+        }
+        if (instantMerged.length === 0) {
+          setSearchStatusMessage(
+            "OpenStreetMap search unavailable right now — local hub suggestions remain active."
+          );
+        }
+      } finally {
+        if (reqId === searchRequestIdRef.current) {
+          setSearchingPlaces(false);
+        }
+      }
+    }, 320);
+
+    return () => {
+      if (searchDebounceTimerRef.current) {
+        window.clearTimeout(searchDebounceTimerRef.current);
+      }
+      searchAbortRef.current?.abort();
+    };
+  }, [locationQuery, cancelPendingSearch]);
+
+  const handleSelectCityHub = useCallback(
+    (hub) => {
+      cancelPendingSearch();
+      reverseGeoAbortRef.current?.abort();
+      reverseGeoRequestIdRef.current += 1;
+      gpsRequestIdRef.current += 1;
+      setLocatingGps(false);
+      setReverseGeocoding(false);
+
+      setSelectedHub({
+        ...hub,
+        address: buildHubAddress(hub),
+      });
+      setPinSource("hub");
+      setZoomLevel(14);
+      setLocationAccuracyM(null);
+      setAutoOpenPopup(true);
+      setGpsStatus(null);
+      setSearchStatusMessage(null);
+      setSearchDropdownOpen(false);
+      setHighlightedIndex(-1);
+      setLocationQuery("");
+    },
+    [cancelPendingSearch]
+  );
+
+  const handleSelectSearchResult = useCallback(
+    (place) => {
+      if (!place || !Number.isFinite(place.lat) || !Number.isFinite(place.lon)) {
+        return;
+      }
+      cancelPendingSearch();
+      gpsRequestIdRef.current += 1;
+      setLocatingGps(false);
+
+      const cleanLat = Number(Number(place.lat).toFixed(6));
+      const cleanLon = Number(Number(place.lon).toFixed(6));
+      const nextLabel = String(place.name || "Searched Location").slice(0, 76);
+
+      if (nextLabel !== locationQuery) {
+        suppressNextSearchRef.current = true;
+      }
+      setLocationQuery(nextLabel);
+      setSearchDropdownOpen(false);
+      setHighlightedIndex(-1);
+      setSearchStatusMessage(null);
+      setGpsStatus(null);
+
+      setSelectedHub({
+        id: place.id || `search-${cleanLat.toFixed(4)}-${cleanLon.toFixed(4)}`,
+        name: String(place.name || "Searched Location").slice(0, 76),
+        hubLabel: place.hubLabel || place.subtitle || place.name,
+        address: place.address || place.hubLabel || place.subtitle || place.name,
+        lat: cleanLat,
+        lon: cleanLon,
+      });
+      setPinSource("search");
+      setZoomLevel(15);
+      setLocationAccuracyM(null);
+      setAutoOpenPopup(true);
+
+      if (place.source === "coords") {
+        void enrichPinnedLocationAddress(cleanLat, cleanLon, "search");
+      } else {
+        reverseGeoAbortRef.current?.abort();
+        reverseGeoRequestIdRef.current += 1;
+        setReverseGeocoding(false);
+      }
+    },
+    [cancelPendingSearch, enrichPinnedLocationAddress, locationQuery]
+  );
+
+  const handleSearchSubmit = async (e) => {
+    e.preventDefault();
+    const trimmed = locationQuery.trim();
+    if (!trimmed) {
+      setSearchStatusMessage("Enter an Indian locality, landmark, city, or lat, lon.");
+      setSearchDropdownOpen(true);
+      return;
+    }
+
+    if (
+      searchDropdownOpen &&
+      highlightedIndex >= 0 &&
+      searchResults[highlightedIndex]
+    ) {
+      handleSelectSearchResult(searchResults[highlightedIndex]);
+      return;
+    }
+
+    const coordMatch = parseCoordinateQuery(trimmed);
+    if (coordMatch) {
+      handleSelectSearchResult({
+        id: `coord-${coordMatch.lat.toFixed(4)}-${coordMatch.lon.toFixed(4)}`,
+        name: `Coordinates (${coordMatch.lat.toFixed(4)}, ${coordMatch.lon.toFixed(4)})`,
+        hubLabel: "Direct Coordinate Pin",
+        address: `${coordMatch.lat.toFixed(5)}, ${coordMatch.lon.toFixed(5)}, India`,
+        lat: coordMatch.lat,
+        lon: coordMatch.lon,
+        source: "coords",
+      });
+      return;
+    }
+
+    if (
+      searchResults.length > 0 &&
+      searchResultsQueryRef.current.toLowerCase() === trimmed.toLowerCase()
+    ) {
+      handleSelectSearchResult(searchResults[0]);
+      return;
+    }
+
+    cancelPendingSearch();
+    const localMatches =
+      typeof searchLocalPlaces === "function" ? searchLocalPlaces(trimmed) : [];
+    if (localMatches.length > 0) {
+      handleSelectSearchResult(normalizeLocalPlace(localMatches[0]));
+      return;
+    }
+
+    const reqId = ++searchRequestIdRef.current;
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+    setSearchingPlaces(true);
+    setSearchStatusMessage(null);
+
+    try {
+      const remotePlaces = await fetchNominatimForward(
+        trimmed,
+        controller.signal
+      );
+      if (reqId !== searchRequestIdRef.current) return;
+      if (remotePlaces.length > 0) {
+        handleSelectSearchResult(remotePlaces[0]);
+      } else {
+        setSearchResults([]);
+        setSearchDropdownOpen(true);
+        setSearchStatusMessage(
+          `No Indian locations matched "${trimmed}". Try a city, neighbourhood, or lat, lon.`
+        );
+      }
+    } catch (err) {
+      if (err?.name !== "AbortError" && reqId === searchRequestIdRef.current) {
+        setSearchDropdownOpen(true);
+        setSearchStatusMessage(
+          "Unable to reach OpenStreetMap search. Try a major city hub or click directly on the map."
+        );
+      }
+    } finally {
+      if (reqId === searchRequestIdRef.current) {
+        setSearchingPlaces(false);
+      }
+    }
+  };
+
+  const handleUseLiveGps = () => {
+    if (typeof navigator === "undefined" || !navigator.geolocation) {
+      setGpsStatus({
+        type: "error",
+        text: "Browser GPS geolocation is unavailable. Search a locality or click on the map to pin.",
+      });
+      return;
+    }
+
+    cancelPendingSearch();
+    setSearchDropdownOpen(false);
+    setSearchStatusMessage(null);
+    setLocationQuery("");
+    setLocatingGps(true);
+    setGpsStatus({
+      type: "info",
+      text: "Acquiring high-accuracy GPS fix...",
+    });
+
+    const gpsReqId = ++gpsRequestIdRef.current;
+
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        if (gpsReqId !== gpsRequestIdRef.current) return;
+        const lat = Number(Number(position.coords.latitude).toFixed(6));
+        const lon = Number(Number(position.coords.longitude).toFixed(6));
+        const accuracy = Number.isFinite(position.coords.accuracy)
+          ? Math.round(position.coords.accuracy)
+          : null;
+
+        setLocatingGps(false);
+        setLocationAccuracyM(accuracy);
+        setPinSource("gps");
+        setZoomLevel(16);
+        setAutoOpenPopup(true);
+        setSelectedHub({
+          id: `gps-${lat.toFixed(4)}-${lon.toFixed(4)}`,
+          name: `Live GPS (${lat.toFixed(4)}, ${lon.toFixed(4)})`,
+          hubLabel: "Live GPS Pin",
+          address: `Resolving address for ${lat.toFixed(5)}, ${lon.toFixed(5)}...`,
+          lat,
+          lon,
+        });
+        setGpsStatus({
+          type: "success",
+          text: accuracy
+            ? `Live GPS locked (±${accuracy}m accuracy)`
+            : "Live GPS coordinates locked",
+        });
+        void enrichPinnedLocationAddress(lat, lon, "gps");
+      },
+      (err) => {
+        if (gpsReqId !== gpsRequestIdRef.current) return;
+        setLocatingGps(false);
+        let text =
+          "Unable to read live GPS. Search your locality or click the map to pin.";
+        if (err?.code === 1) {
+          text =
+            "Location permission denied. Allow GPS access in your browser or search/click on the map.";
+        } else if (err?.code === 2) {
+          text =
+            "GPS signal unavailable on this device. Search your area or drop a pin on the map.";
+        } else if (err?.code === 3) {
+          text =
+            "GPS fix timed out (8s). Retry outdoors or search/click your shift zone on the map.";
+        }
+        setGpsStatus({ type: "error", text });
+      },
+      { enableHighAccuracy: true, timeout: 8000 }
+    );
+  };
+
+  const handleMapClickLocation = useCallback(
+    ({ lat, lon }) => {
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+      const cleanLat = Number(Number(lat).toFixed(6));
+      const cleanLon = Number(Number(lon).toFixed(6));
+
+      cancelPendingSearch();
+      gpsRequestIdRef.current += 1;
+      setLocatingGps(false);
+      setGpsStatus(null);
+      setSearchStatusMessage(null);
+      setSearchDropdownOpen(false);
+      setLocationQuery("");
+
+      setPinSource("map-click");
+      setZoomLevel(15);
+      setLocationAccuracyM(null);
+      setAutoOpenPopup(true);
+      setSelectedHub({
+        id: `pin-${cleanLat.toFixed(4)}-${cleanLon.toFixed(4)}`,
+        name: `Custom Pin (${cleanLat.toFixed(4)}, ${cleanLon.toFixed(4)})`,
+        hubLabel: "Resolving street & city...",
+        address: `${cleanLat.toFixed(5)}, ${cleanLon.toFixed(5)}`,
+        lat: cleanLat,
+        lon: cleanLon,
+      });
+
+      void enrichPinnedLocationAddress(cleanLat, cleanLon, "map-click");
+    },
+    [cancelPendingSearch, enrichPinnedLocationAddress]
+  );
 
   const handleCompleteRide = async () => {
     if (!selectedRider) return;
@@ -276,7 +991,7 @@ export function RiderApp({
         is_rain_or_night: isRainOrNight,
         lat: selectedHub.lat,
         lon: selectedHub.lon,
-        city: selectedHub.name,
+        city: String(selectedHub.name || "Bengaluru").slice(0, 80),
       });
       setRideFeedback(res);
       onRiderUpdated(res.rider);
@@ -692,8 +1407,8 @@ export function RiderApp({
 
       {/* RIGHT: LIVE OPENSTREETMAP + RISK ENGINE + DIGITAL CERTIFICATE */}
       <div className="space-y-5 lg:col-span-7">
-        <Card className="overflow-hidden">
-          <CardHeader className="pb-3">
+        <Card className="overflow-visible">
+          <CardHeader className="space-y-3 pb-3">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div>
                 <CardTitle className="flex items-center gap-2">
@@ -701,8 +1416,8 @@ export function RiderApp({
                   Live Delivery Hub &amp; Risk Engine Telemetry
                 </CardTitle>
                 <CardDescription>
-                  OpenStreetMap shift zone &amp; live Open-Meteo weather driving dynamic
-                  ₹2 / ₹4 Term Life &amp; PTD pricing
+                  Interactive satellite/street shift pin &amp; live Open-Meteo weather
+                  driving dynamic ₹2 / ₹4 Term Life &amp; PTD pricing
                 </CardDescription>
               </div>
 
@@ -711,10 +1426,10 @@ export function RiderApp({
                   <button
                     key={hub.id}
                     type="button"
-                    onClick={() => setSelectedHub(hub)}
+                    onClick={() => handleSelectCityHub(hub)}
                     className={cn(
                       "rounded-lg border px-2.5 py-1 text-xs font-semibold transition-all",
-                      selectedHub.id === hub.id
+                      pinSource === "hub" && selectedHub.id === hub.id
                         ? "border-[#0F1E46] bg-[#0F1E46] text-white shadow-sm"
                         : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
                     )}
@@ -724,6 +1439,264 @@ export function RiderApp({
                 ))}
               </div>
             </div>
+
+            {/* Maps-Style Location Search + Live GPS Controls */}
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+              <form
+                ref={searchWrapperRef}
+                onSubmit={handleSearchSubmit}
+                className="relative flex-1"
+              >
+                <div className="flex items-center rounded-xl border border-slate-300 bg-white pl-3 pr-1.5 shadow-sm transition-all focus-within:border-[#1E3A8A] focus-within:ring-2 focus-within:ring-[#1E3A8A]/20">
+                  <Search className="h-4 w-4 shrink-0 text-slate-400" />
+                  <input
+                    ref={searchInputRef}
+                    type="text"
+                    value={locationQuery}
+                    onChange={(e) => {
+                      suppressNextSearchRef.current = false;
+                      setLocationQuery(e.target.value);
+                    }}
+                    onFocus={() => {
+                      if (searchResults.length > 0 || searchStatusMessage) {
+                        setSearchDropdownOpen(true);
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "ArrowDown" && searchResults.length > 0) {
+                        e.preventDefault();
+                        setSearchDropdownOpen(true);
+                        setHighlightedIndex((prev) =>
+                          prev < searchResults.length - 1 ? prev + 1 : 0
+                        );
+                      } else if (e.key === "ArrowUp" && searchResults.length > 0) {
+                        e.preventDefault();
+                        setSearchDropdownOpen(true);
+                        setHighlightedIndex((prev) =>
+                          prev > 0 ? prev - 1 : searchResults.length - 1
+                        );
+                      } else if (e.key === "Escape") {
+                        setSearchDropdownOpen(false);
+                        setHighlightedIndex(-1);
+                      }
+                    }}
+                    placeholder="Search Indian locality, hub, or lat, lon (e.g. Connaught Place, 28.6139, 77.2090)"
+                    aria-label="Search delivery location or coordinates"
+                    aria-autocomplete="list"
+                    aria-expanded={searchDropdownOpen}
+                    className="h-9 w-full bg-transparent px-2.5 text-xs font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none"
+                  />
+                  {searchingPlaces && (
+                    <Loader2 className="mr-1.5 h-3.5 w-3.5 shrink-0 animate-spin text-[#1E3A8A]" />
+                  )}
+                  {locationQuery && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        cancelPendingSearch();
+                        suppressNextSearchRef.current = false;
+                        setLocationQuery("");
+                        setSearchResults([]);
+                        setSearchDropdownOpen(false);
+                        setHighlightedIndex(-1);
+                        setSearchStatusMessage(null);
+                        searchInputRef.current?.focus();
+                      }}
+                      aria-label="Clear location search"
+                      className="mr-1 rounded-md p-1 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="primary"
+                    className="h-7 shrink-0 rounded-lg px-2.5 text-[11px]"
+                  >
+                    Pin
+                  </Button>
+                </div>
+
+                {searchDropdownOpen &&
+                  (searchResults.length > 0 ||
+                    searchingPlaces ||
+                    searchStatusMessage) && (
+                    <div className="absolute left-0 right-0 top-full z-[800] mt-1.5 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl shadow-slate-900/15">
+                      {searchingPlaces && (
+                        <div className="flex items-center gap-2 border-b border-slate-100 bg-slate-50 px-3 py-1.5 text-[11px] font-medium text-slate-500">
+                          <Loader2 className="h-3 w-3 animate-spin text-[#1E3A8A]" />
+                          Searching OpenStreetMap India...
+                        </div>
+                      )}
+
+                      {searchResults.length > 0 ? (
+                        <ul
+                          role="listbox"
+                          aria-label="Location autocomplete suggestions"
+                          className="thin-scrollbar max-h-60 divide-y divide-slate-100 overflow-y-auto"
+                        >
+                          {searchResults.map((place, idx) => {
+                            const isActive = idx === highlightedIndex;
+                            return (
+                              <li key={place.id} role="none">
+                                <button
+                                  type="button"
+                                  role="option"
+                                  aria-selected={isActive}
+                                  onMouseEnter={() => setHighlightedIndex(idx)}
+                                  onClick={() => handleSelectSearchResult(place)}
+                                  className={cn(
+                                    "flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition-colors",
+                                    isActive ? "bg-indigo-50/90" : "hover:bg-slate-50"
+                                  )}
+                                >
+                                  <div className="flex min-w-0 items-start gap-2">
+                                    <MapPin
+                                      className={cn(
+                                        "mt-0.5 h-3.5 w-3.5 shrink-0",
+                                        place.source === "coords"
+                                          ? "text-amber-600"
+                                          : place.source === "local"
+                                            ? "text-[#059669]"
+                                            : "text-[#1E3A8A]"
+                                      )}
+                                    />
+                                    <div className="min-w-0">
+                                      <p className="truncate text-xs font-bold text-[#0F1E46]">
+                                        {place.name}
+                                      </p>
+                                      <p className="truncate text-[11px] text-slate-500">
+                                        {place.subtitle}
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <span className="shrink-0 rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600">
+                                    {place.lat.toFixed(4)}, {place.lon.toFixed(4)}
+                                  </span>
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      ) : (
+                        searchStatusMessage && (
+                          <p className="px-3 py-2.5 text-xs text-slate-600">
+                            {searchStatusMessage}
+                          </p>
+                        )
+                      )}
+                    </div>
+                  )}
+              </form>
+
+              <Button
+                type="button"
+                variant="emerald"
+                size="sm"
+                disabled={locatingGps}
+                onClick={handleUseLiveGps}
+                className="h-9 shrink-0 rounded-xl px-3 text-xs font-bold shadow-sm"
+              >
+                {locatingGps ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Locating GPS...
+                  </>
+                ) : (
+                  <>
+                    <LocateFixed className="h-3.5 w-3.5" />
+                    Use My Live GPS
+                  </>
+                )}
+              </Button>
+            </div>
+
+            {gpsStatus && (
+              <div
+                className={cn(
+                  "flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-[11px] font-medium",
+                  gpsStatus.type === "error"
+                    ? "border-red-200 bg-red-50 text-red-700"
+                    : gpsStatus.type === "success"
+                      ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                      : "border-indigo-200 bg-indigo-50 text-[#1E3A8A]"
+                )}
+              >
+                <span className="flex items-center gap-1.5">
+                  {gpsStatus.type === "info" ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  ) : gpsStatus.type === "error" ? (
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <LocateFixed className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  {gpsStatus.text}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setGpsStatus(null)}
+                  aria-label="Dismiss GPS status"
+                  className="rounded p-0.5 opacity-70 hover:opacity-100"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            )}
+
+            {/* Pinned Location Strip */}
+            {(() => {
+              const sourceMeta = PIN_SOURCE_META[pinSource] || PIN_SOURCE_META.hub;
+              const googleMapsUrl = `https://www.google.com/maps?q=${selectedHub.lat.toFixed(
+                6
+              )},${selectedHub.lon.toFixed(6)}`;
+              return (
+                <div className="flex flex-col gap-2 rounded-xl border border-slate-200/90 bg-slate-50/90 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge
+                        variant={sourceMeta.badgeVariant}
+                        className="px-2 py-0 text-[10px]"
+                      >
+                        {sourceMeta.label}
+                      </Badge>
+                      <span className="truncate text-xs font-bold text-[#0F1E46]">
+                        {selectedHub.name}
+                      </span>
+                      {reverseGeocoding && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-medium text-slate-500">
+                          <Loader2 className="h-3 w-3 animate-spin text-[#1E3A8A]" />
+                          Resolving street...
+                        </span>
+                      )}
+                    </div>
+                    <p className="truncate text-[11px] text-slate-600">
+                      {selectedHub.address || selectedHub.hubLabel}
+                    </p>
+                  </div>
+
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <span className="rounded-lg border border-slate-200 bg-white px-2 py-1 font-mono text-[10px] font-semibold text-slate-700">
+                      {selectedHub.lat.toFixed(5)}, {selectedHub.lon.toFixed(5)}
+                    </span>
+                    {pinSource === "gps" && locationAccuracyM !== null && (
+                      <span className="rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-1 font-mono text-[10px] font-semibold text-emerald-800">
+                        ±{locationAccuracyM}m
+                      </span>
+                    )}
+                    <a
+                      href={googleMapsUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-white px-2 py-1 text-[10px] font-bold text-[#1E3A8A] transition-colors hover:bg-indigo-50"
+                    >
+                      Open in Google Maps
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
+                </div>
+              );
+            })()}
           </CardHeader>
 
           <CardContent className="space-y-4">
@@ -735,9 +1708,16 @@ export function RiderApp({
                 riskScore={displayedRiskScore}
                 activeCoverAmount={activeCover}
                 riderName={selectedRider?.name || "Gig Partner"}
+                mapStyle={mapStyle}
+                onMapStyleChange={setMapStyle}
+                zoomLevel={zoomLevel}
+                pinSource={pinSource}
+                locationAccuracyM={locationAccuracyM}
+                autoOpenPopup={autoOpenPopup}
+                onMapClickLocation={handleMapClickLocation}
               />
 
-              <div className="pointer-events-none absolute right-3 top-3 z-[400] flex flex-col items-end gap-1.5">
+              <div className="pointer-events-none absolute right-3 top-12 z-[450] flex flex-col items-end gap-1.5 sm:top-3">
                 <Badge
                   variant={isRainOrNight ? "amber" : "emerald"}
                   className="shadow-md backdrop-blur"
